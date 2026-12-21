@@ -1,6 +1,16 @@
 import XCTest
 @testable import LidCodeKit
 
+extension LidCodeRuntime {
+    /// Real arming starts a hold first. Otherwise the first tick turns protection
+    /// off and the test depends on a local root helper to turn it back on.
+    func armForAutoOffTest(keepUntilTimer: Bool = false) {
+        beginHold(second: 3600, mode: .manual)
+        setClamshellStateForTest(isArmed: true, isActive: true, keepUntilTimer: keepUntilTimer)
+        XCTAssertTrue(isHeldForTest)
+    }
+}
+
 /// Auto-off-when-done: once closed-lid protection is armed and active, and every
 /// tracked session has finished, the setting disarms itself after a grace window —
 /// but only when the user explicitly asked for it (`isLidOffWhenDoneOn`), and never
@@ -23,6 +33,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = LidCodeRuntime(
             setting: .default,
             log: ActivityLog(url: logUrl),
+            helper: HelperClient(path: "/tmp/lidcode-test-\(UUID().uuidString).sock"),
             battery: { BatteryReading(percent: 90, isCharging: true, isOnMain: true) },
             thermal: { ThermalReading(level: .nominal) })
         runtime.disablePersistenceForTest()
@@ -46,7 +57,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         defer { runtime.shutdown() }
 
         XCTAssertTrue(Setting.default.isLidOffWhenDoneOn, "precondition: ships on by default")
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         XCTAssertTrue(runtime.snapshot.isClamshellArmed, "still armed while a session is running")
@@ -80,7 +91,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         runtime.setAgentSessionForTest(.empty)
@@ -97,7 +108,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         defer { runtime.shutdown() }
 
         _ = runtime.updateSetting(SettingPatch(isLidOffWhenDoneOn: false))
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         runtime.setAgentSessionForTest(.empty)
@@ -128,7 +139,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         defer { runtime.shutdown() }
 
         _ = runtime.updateSetting(SettingPatch(isLidEndingAlertOn: false))
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
 
@@ -154,7 +165,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(.empty)
         // Several ticks with nothing running yet, long past the grace window if the
         // clock had (incorrectly) started at arm time.
@@ -182,7 +193,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         runtime.setAgentSessionForTest(blockedSession())
@@ -199,7 +210,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         runtime.setAgentSessionForTest(.empty)
@@ -217,7 +228,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true, keepUntilTimer: true)
+        runtime.armForAutoOffTest(keepUntilTimer: true)
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         runtime.setAgentSessionForTest(.empty)
@@ -234,7 +245,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = makeRuntime()
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.setAgentSessionForTest(runningSession())
         runtime.tickForTest()
         // Briefly empty (grace clock starts)...
@@ -265,6 +276,7 @@ final class AutoOffWhenDoneTest: XCTestCase {
         let runtime = LidCodeRuntime(
             setting: setting,
             log: ActivityLog(url: logUrl),
+            helper: HelperClient(path: "/tmp/lidcode-test-\(UUID().uuidString).sock"),
             battery: { BatteryReading(percent: 90, isCharging: true, isOnMain: true) },
             thermal: { ThermalReading(level: .nominal) })
         runtime.disablePersistenceForTest()

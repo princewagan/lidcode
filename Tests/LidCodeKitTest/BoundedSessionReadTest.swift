@@ -90,6 +90,7 @@ final class BoundedSessionReadTest: XCTestCase {
         let runtime = LidCodeRuntime(
             setting: .default,
             log: ActivityLog(url: logUrl),
+            helper: HelperClient(path: "/tmp/lidcode-test-\(UUID().uuidString).sock"),
             battery: { BatteryReading(percent: 80, isCharging: true, isOnMain: true) },
             thermal: { ThermalReading(level: .nominal) },
             sessionReader: sessionReader)
@@ -212,7 +213,7 @@ final class BoundedSessionReadTest: XCTestCase {
         let runtime = makeRuntime(sessionReader: reader)
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         // Fresh `.running` session seen while armed — `hasSeenWorkSinceArm`
         // becomes true, same precondition every other auto-off test needs.
         runtime.tickForTest()
@@ -246,7 +247,7 @@ final class BoundedSessionReadTest: XCTestCase {
         let runtime = makeRuntime(sessionReader: reader)
         defer { runtime.shutdown() }
 
-        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.armForAutoOffTest()
         runtime.tickForTest()
         XCTAssertTrue(runtime.snapshot.isClamshellArmed)
 
