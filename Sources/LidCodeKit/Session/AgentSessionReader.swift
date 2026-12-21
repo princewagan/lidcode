@@ -93,6 +93,18 @@ public struct AgentLogLine: Sendable, Equatable {
     public var toolName: String?
 }
 
+// MARK: - AgentSessionReading (testable seam)
+
+/// What `LidCodeRuntime.tick()` actually needs from a session reader.
+///
+/// Exists so a test can inject a reader whose `readAgentSession` blocks or sleeps,
+/// without touching real Warp/Claude/Codex files. `AgentSessionReader` conforms below
+/// with no behavior change — its existing default-argument method already matches
+/// this shape.
+public protocol AgentSessionReading: Sendable {
+    func readAgentSession(asOf now: Date, isWarpEnabled: Bool) -> AgentSessionSnapshot
+}
+
 // MARK: - AgentSessionReader
 
 /// Combines native Claude/Codex transcripts with optional local Warp events.
@@ -107,7 +119,7 @@ public struct AgentLogLine: Sendable, Equatable {
 ///   5. Returns `AgentSessionSnapshot` with all non-pruned sessions.
 ///
 /// Strictly read-only. The Warp database is opened `mode=ro`.
-public final class AgentSessionReader: @unchecked Sendable {
+public final class AgentSessionReader: AgentSessionReading, @unchecked Sendable {
 
     // MARK: - Constants (kept public for tests)
 
@@ -257,7 +269,14 @@ public final class AgentSessionReader: @unchecked Sendable {
                 status: effectiveStatus,
                 lastEvent: sess.lastEvent,
                 lastSeenAt: sess.lastSeenAt,
-                statusChangedAt: changedAt
+                statusChangedAt: changedAt,
+                // Review #8: `checkTimeout` sets `lastEvent = "stop"` — the same
+                // string a REAL finish uses — so `sess.timedOut` is the only
+                // signal that distinguishes "the agent actually finished" from
+                // "nobody looked at this session for 10 minutes". Propagated so
+                // `AlertMonitor` can withhold the session-completed alert for
+                // the timeout-demotion case specifically.
+                isTimedOutFinish: sess.timedOut
             ))
         }
 

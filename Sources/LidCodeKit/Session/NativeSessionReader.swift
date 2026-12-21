@@ -41,6 +41,12 @@ final class NativeSessionReader {
                 session.status = .finished
                 session.lastEvent = "stop"
                 session.statusChangedAt = session.lastSeenAt.addingTimeInterval(AgentSessionReader.staleAfterSecond)
+                // Review #8: same ambiguity as `AgentSessionReader`'s own
+                // `checkTimeout` — `lastEvent = "stop"` is indistinguishable
+                // from a real finish, so this flag is the only signal
+                // `AlertMonitor` can use to withhold the session-completed
+                // alert for this specific demotion.
+                session.isTimedOutFinish = true
             }
             sessions.append(session)
         }
@@ -138,7 +144,18 @@ final class NativeSessionReader {
                 if type == "event_msg" {
                     switch payload["type"] as? String {
                     case "task_started", "user_message": next = .running; event = "prompt_submit"
-                    case "task_complete", "turn_complete", "turn_aborted": next = .finished; event = "stop"
+                    case "task_complete":
+                        // Verified against real session data (grepped ~700 .jsonl files
+                        // under ~/.codex/sessions): a usage-limit or auth failure ends a
+                        // turn with `task_complete.last_agent_message == null` and a
+                        // non-null `task_complete.error` object (e.g. `{"message": "You've
+                        // hit your usage limit...", "codex_error_info":
+                        // "usage_limit_exceeded"}`). Previously this mapped to `.finished`
+                        // indistinguishably from a normal completion.
+                        let hasError = (payload["error"] as? [String: Any]) != nil
+                        next = hasError ? .error : .finished
+                        event = hasError ? "stop_failure" : "stop"
+                    case "turn_complete", "turn_aborted": next = .finished; event = "stop"
                     default: break
                     }
                 }

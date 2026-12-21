@@ -48,6 +48,15 @@ public struct AgentSessionInfo: Codable, Sendable, Equatable, Identifiable {
     /// Timestamp when `status` last CHANGED (not last-seen).
     /// Used for "10m ago" relative display.
     public var statusChangedAt: Date
+    /// True when this session reached `.finished` because `AgentSessionReader`'s/
+    /// `NativeSessionReader`'s 10-minute running timeout demoted it, rather than
+    /// a real `stop`/`turn_complete`/`task_complete` event. Both demotion sites
+    /// set `lastEvent = "stop"` for lack of a better wire-safe event name — the
+    /// same string a genuine finish uses — so this flag is the only way
+    /// `AlertMonitor` can tell "the agent actually finished" apart from "nobody
+    /// looked at this session for 10 minutes" (review #8: a session-completed
+    /// alert must not fire for the timeout-demotion case).
+    public var isTimedOutFinish: Bool
 
     public init(
         id: String,
@@ -59,7 +68,8 @@ public struct AgentSessionInfo: Codable, Sendable, Equatable, Identifiable {
         status: AgentStatus,
         lastEvent: String,
         lastSeenAt: Date,
-        statusChangedAt: Date
+        statusChangedAt: Date,
+        isTimedOutFinish: Bool = false
     ) {
         self.id = id
         self.agent = agent
@@ -71,6 +81,32 @@ public struct AgentSessionInfo: Codable, Sendable, Equatable, Identifiable {
         self.lastEvent = lastEvent
         self.lastSeenAt = lastSeenAt
         self.statusChangedAt = statusChangedAt
+        self.isTimedOutFinish = isTimedOutFinish
+    }
+
+    /// Hand-written only for `isTimedOutFinish` (Amendment 3, review #2, Low):
+    /// the default auto-synthesized `Decodable` requires every key to be
+    /// present regardless of this property's default parameter value in the
+    /// memberwise initializer above — a default argument only helps a caller
+    /// constructing one in Swift code, it does nothing for `Decodable`. A
+    /// newer CLI/MCP build (this field already present) reading an OLDER
+    /// app's live snapshot (this field not yet added) would otherwise fail to
+    /// decode `AgentSessionSnapshot` entirely whenever any session existed.
+    /// `CodingKeys` is left to the compiler's own synthesis — every other key
+    /// here decodes exactly as it always has.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        agent = try container.decode(String.self, forKey: .agent)
+        cwd = try container.decode(String.self, forKey: .cwd)
+        project = try container.decode(String.self, forKey: .project)
+        title = try container.decode(String.self, forKey: .title)
+        titleSource = try container.decode(String.self, forKey: .titleSource)
+        status = try container.decode(AgentStatus.self, forKey: .status)
+        lastEvent = try container.decode(String.self, forKey: .lastEvent)
+        lastSeenAt = try container.decode(Date.self, forKey: .lastSeenAt)
+        statusChangedAt = try container.decode(Date.self, forKey: .statusChangedAt)
+        isTimedOutFinish = try container.decodeIfPresent(Bool.self, forKey: .isTimedOutFinish) ?? false
     }
 }
 
@@ -82,6 +118,10 @@ public struct AgentSessionSnapshot: Codable, Sendable, Equatable {
     public var sessions: [AgentSessionInfo]
     /// Sessions where status == .running. The single number the hold predicate reads.
     public var activeCount: Int { sessions.filter { $0.status == AgentStatus.running }.count }
+    /// Sessions where status == .blocked — waiting on the user's approval/input.
+    /// This is real, unfinished work: a session blocked on the user is not "done",
+    /// and auto-off-when-done must treat it the same as a running session.
+    public var blockedCount: Int { sessions.filter { $0.status == AgentStatus.blocked }.count }
     /// cwd basename when nothing is running. Used by the UI subtitle fallback.
     public var fallbackName: String?
 

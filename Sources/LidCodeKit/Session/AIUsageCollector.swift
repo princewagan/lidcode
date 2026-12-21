@@ -34,6 +34,130 @@ public enum AIUsageCollector {
                            severity: summary?.severity ?? "normal", fetchedAt: now, isStale: false, accounts: accounts)
     }
 
+    /// Bounds the whole collection pass, including Codex's unbounded `FileHandle`
+    /// reads. A pass that does not finish in time is treated the same as a failed
+    /// pass: the caller keeps showing the last good numbers (via `previous`'s
+    /// carry-forward logic inside `collect`), rather than this call hanging whatever
+    /// flag the caller is using to track "a refresh is in flight".
+    ///
+    /// The 20s default is deliberately looser than the 15s network timeout already
+    /// inside `claude(_:now:allowFallback:)`, so a genuinely slow-but-working network
+    /// call is not punished, while a hung filesystem walk cannot hold the caller's
+    /// flag forever.
+    public static func collectBounded(
+        _ profiles: [AIProfile], previous: ClaudeUsage?, timeoutSecond: UInt64 = 20, now: Date = Date()
+    ) async -> ClaudeUsage? {
+        await collectBounded(timeoutSecond: timeoutSecond) {
+            await collect(profiles, previous: previous, now: now)
+        }
+    }
+
+    /// True while a real `operation()` is physically running, regardless of
+    /// whether the `collectBounded` call that started it has already given up
+    /// waiting and returned. Guarded by `inFlightLock` — this is the in-flight
+    /// guard below checks before starting ANOTHER real pass (Amendment 3,
+    /// review #2, Low).
+    ///
+    /// Without this, every caller that re-tries on its own schedule after a
+    /// timeout (`AppModel.refreshUsage()`'s 300s loop, concretely) strands one
+    /// more cooperative-thread-pool thread per retry during a sustained hang
+    /// — the 20s bound only ever protected the CALLER's "is a refresh in
+    /// flight" flag (Phase 1's fix), it never stopped the real, unbounded,
+    /// non-cooperating work underneath from being started again on top of a
+    /// copy that is still running.
+    private static let inFlightLock = NSLock()
+    private static var isOperationInFlight = false
+
+    /// Synchronous wrappers around `inFlightLock` — `NSLock.lock()`/`unlock()`
+    /// called directly from inside an `async` closure is flagged unavailable
+    /// under strict concurrency (and is a hard error in the Swift 6 language
+    /// mode); routing through a plain synchronous function avoids that while
+    /// keeping the same lock.
+    private static func tryBeginOperationInFlight() -> Bool {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        guard !isOperationInFlight else { return false }
+        isOperationInFlight = true
+        return true
+    }
+
+    private static func endOperationInFlight() {
+        inFlightLock.lock()
+        isOperationInFlight = false
+        inFlightLock.unlock()
+    }
+
+    /// Resets the in-flight guard directly. Only ever needed by a test that
+    /// deliberately leaves an orphaned, never-finishing operation running in
+    /// the background (to prove `collectBounded` does not wait for it) and
+    /// must not let that orphan's `isOperationInFlight = true` leak into a
+    /// later, unrelated test in the same process.
+    static func resetInFlightGuardForTest() {
+        inFlightLock.lock()
+        isOperationInFlight = false
+        inFlightLock.unlock()
+    }
+
+    /// The timeout race itself, factored out so a test can bound a deliberately slow
+    /// fake operation without waiting on real disk I/O or constructing a fake Codex
+    /// session directory. Not `private`: `@testable import` reaches it, the public
+    /// `collectBounded(_:previous:timeoutSecond:now:)` above is the production entry
+    /// point.
+    ///
+    /// Review #4: `withTaskGroup` does NOT actually bound a blocking hang. Its
+    /// documented contract awaits every remaining child task when the closure's
+    /// scope exits — `group.cancelAll()` marks a task cancelled, but a
+    /// synchronous, non-cooperating call (Codex's unbounded `FileHandle` reads)
+    /// ignores cancellation entirely and keeps running, so the `await
+    /// withTaskGroup { ... }` call itself does not return until that child
+    /// finally finishes — verified by a scratch build where the timeout "won"
+    /// the race internally but the call still blocked for the full hang
+    /// duration. The caller's `defer` that was supposed to clear its "refresh in
+    /// flight" flag therefore never ran within the timeout either.
+    ///
+    /// The fix: race via `withCheckedContinuation`, with two independent
+    /// `Task.detached` operations each calling a lock-guarded `resumeOnce` the
+    /// moment THEY finish — and critically, this function never `await`s
+    /// either task itself, so the "loser" (whichever of the real operation or
+    /// the timeout sleep finishes second) can keep running in the background
+    /// indefinitely without blocking this call's return. `resumeOnce`'s lock
+    /// makes the second caller's attempt a safe no-op.
+    ///
+    /// The in-flight guard (review #2, Low) wraps `operation` itself, not the
+    /// race: `isOperationInFlight` is cleared exactly when the REAL operation
+    /// finishes, whichever branch of the race already resumed the
+    /// continuation — a second call arriving while that is still true skips
+    /// starting another real operation entirely and returns `nil` immediately
+    /// (the same answer a timeout already produces, so every caller's
+    /// carry-forward logic already handles it).
+    static func collectBounded(
+        timeoutSecond: UInt64, operation: @escaping @Sendable () async -> ClaudeUsage?
+    ) async -> ClaudeUsage? {
+        guard tryBeginOperationInFlight() else { return nil }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<ClaudeUsage?, Never>) in
+            let resumeLock = NSLock()
+            var hasResumed = false
+            func resumeOnce(_ value: ClaudeUsage?) {
+                resumeLock.lock()
+                defer { resumeLock.unlock() }
+                guard !hasResumed else { return }
+                hasResumed = true
+                continuation.resume(returning: value)
+            }
+
+            Task.detached {
+                let result = await operation()
+                endOperationInFlight()
+                resumeOnce(result)
+            }
+            Task.detached {
+                try? await Task.sleep(nanoseconds: timeoutSecond * 1_000_000_000)
+                resumeOnce(nil)
+            }
+        }
+    }
+
     public static func write(_ usage: ClaudeUsage, to url: URL = ClaudeUsageReader.usageURL) throws {
         func window(_ value: UsageWindow?) -> Any {
             guard let value else { return NSNull() }

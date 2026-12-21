@@ -559,4 +559,32 @@ final class AgentStatusEnumTest: XCTestCase {
         XCTAssertEqual(snapshot.activeCount, 1,
                        "only running status satisfies the keep-awake predicate")
     }
+
+    // MARK: - isTimedOutFinish decode compatibility (Amendment 3, review #2, Low)
+
+    /// A newer CLI/MCP build (this field present) reading an OLDER running
+    /// app's live snapshot (this field not yet added) must not fail to
+    /// decode the whole session list just because one key is missing.
+    func testAgentSessionInfoDecodesWithoutIsTimedOutFinishKey() throws {
+        let legacyJSON = """
+        {"id":"s1","agent":"claude","cwd":"/tmp/p","project":"p","title":"p",
+         "titleSource":"cwd-basename","status":"finished","lastEvent":"stop",
+         "lastSeenAt":"2026-01-01T00:00:00Z","statusChangedAt":"2026-01-01T00:00:00Z"}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(AgentSessionInfo.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.id, "s1")
+        XCTAssertFalse(decoded.isTimedOutFinish, "a missing key must decode to false, not throw")
+    }
+
+    func testAgentSessionInfoRoundTripsIsTimedOutFinishWhenPresent() throws {
+        let session = AgentSessionInfo(
+            id: "s1", agent: "claude", cwd: "/tmp", project: "p", title: "t",
+            titleSource: "cwd-basename", status: .finished, lastEvent: "stop",
+            lastSeenAt: Date(), statusChangedAt: Date(), isTimedOutFinish: true)
+        let data = try JSONEncoder().encode(session)
+        let decoded = try JSONDecoder().decode(AgentSessionInfo.self, from: data)
+        XCTAssertTrue(decoded.isTimedOutFinish)
+    }
 }

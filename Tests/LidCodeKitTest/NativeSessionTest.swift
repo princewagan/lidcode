@@ -133,6 +133,42 @@ final class NativeSessionTest: XCTestCase {
         XCTAssertEqual(snapshot.sessions.first?.id, "large-codex")
         XCTAssertEqual(snapshot.sessions.first?.status, .finished)
     }
+    /// Verified against real session data: a usage-limit or auth failure ends a Codex
+    /// turn with `task_complete.last_agent_message == null` and a non-null
+    /// `task_complete.error` object. The anonymized shape below is a reduced copy of
+    /// a real line found under `~/.codex/sessions` (`grep`-confirmed during Phase 2
+    /// execution — see the Phase 2 completion report for the exact original).
+    func testCodexTaskCompleteWithErrorFieldMapsToErrorStatus() throws {
+        let meta: [String: Any] = ["type": "session_meta", "timestamp": stamp(-10),
+                                   "payload": ["id": "codex-error", "cwd": "/tmp/codex-project"]]
+        let started: [String: Any] = ["type": "event_msg", "timestamp": stamp(-9),
+                                      "payload": ["type": "task_started"]]
+        let completeWithError: [String: Any] = ["type": "event_msg", "timestamp": stamp(-5),
+            "payload": ["type": "task_complete", "turn_id": "t1", "last_agent_message": NSNull(),
+                        "error": ["message": "You've hit your usage limit. Try again later.",
+                                  "codex_error_info": "usage_limit_exceeded"]]]
+        try write([meta, started, completeWithError], at: "sessions/2027/01/15/rollout.jsonl")
+        let snapshot = reader(.codex).readAgentSession(asOf: now)
+        XCTAssertEqual(snapshot.sessions.first?.status, .error)
+        XCTAssertEqual(snapshot.sessions.first?.lastEvent, "stop_failure")
+        XCTAssertEqual(snapshot.activeCount, 0)
+    }
+
+    /// Regression guard: a normal completion (no `error` field at all) must still map
+    /// to `.finished`, exactly as before this mapping was split out.
+    func testCodexTaskCompleteWithoutErrorFieldStillMapsToFinished() throws {
+        let meta: [String: Any] = ["type": "session_meta", "timestamp": stamp(-10),
+                                   "payload": ["id": "codex-ok", "cwd": "/tmp/codex-project"]]
+        let started: [String: Any] = ["type": "event_msg", "timestamp": stamp(-9),
+                                      "payload": ["type": "task_started"]]
+        let completeOk: [String: Any] = ["type": "event_msg", "timestamp": stamp(-5),
+            "payload": ["type": "task_complete", "turn_id": "t1", "last_agent_message": "Done."]]
+        try write([meta, started, completeOk], at: "sessions/2027/01/16/rollout.jsonl")
+        let snapshot = reader(.codex).readAgentSession(asOf: now)
+        XCTAssertEqual(snapshot.sessions.first?.status, .finished)
+        XCTAssertEqual(snapshot.sessions.first?.lastEvent, "stop")
+    }
+
     func testWarpToggleDefaultsOnForExistingSettingsAndPatchesIndependently() throws {
         let setting = try JSONDecoder().decode(Setting.self, from: Data("{}".utf8))
         XCTAssertTrue(setting.isWarpIntegrationOn)
