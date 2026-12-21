@@ -56,7 +56,22 @@ enum HelperInstaller {
 
     /// Blocks while the system authorisation prompt is up, which is the point: the
     /// user is looking at a modal dialog and there is nothing else for the panel to do.
-    static func install() throws {
+    ///
+    /// - Parameters:
+    ///   - willBlockMainThread: called immediately before the synchronous
+    ///     `NSAppleScript` call, which can legitimately sit for 90-100+s with a
+    ///     password prompt up — comfortably past the watchdog's ~90s confirmed-stall
+    ///     threshold. The caller is expected to pause the main-thread watchdog here
+    ///     (`LidCodeRuntime.pauseMainThreadWatchdog`) so a slow admin prompt is never
+    ///     mistaken for a wedged run loop and killed mid-install (review #2).
+    ///   - didUnblockMainThread: called right after the call returns, success or
+    ///     failure, so the caller can resume the watchdog
+    ///     (`LidCodeRuntime.resumeMainThreadWatchdog`) rather than rely solely on the
+    ///     pause's own 10-minute cap.
+    static func install(
+        willBlockMainThread: () -> Void = {},
+        didUnblockMainThread: () -> Void = {}
+    ) throws {
         guard let scriptPath else { throw Failure.notBundled }
 
         let uid = getuid()
@@ -69,7 +84,9 @@ enum HelperInstaller {
         guard let apple = NSAppleScript(source: script) else {
             throw Failure.failed("could not build the authorisation request")
         }
+        willBlockMainThread()
         apple.executeAndReturnError(&errorInfo)
+        didUnblockMainThread()
 
         if let errorInfo {
             // -128 is the user dismissing the password prompt. That is a decision, not

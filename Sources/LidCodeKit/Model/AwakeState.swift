@@ -102,6 +102,12 @@ public struct RuntimeSnapshot: Codable, Sendable {
     /// on the runtime tick, or when both shell commands time out.
     public var memory: MemoryReading?
 
+    /// True when the most recent session read (Warp log / native Claude or Codex
+    /// transcripts) did not complete inside its bound and this snapshot's
+    /// `agentSession` is the last known-good value rather than a fresh read. Plumbing
+    /// only in Phase 1 — no UI affordance is wired to it yet.
+    public var isSessionReadStale: Bool
+
     public init(
         isAwakeHeld: Bool = false,
         isAssertionActive: Bool = false,
@@ -125,7 +131,8 @@ public struct RuntimeSnapshot: Codable, Sendable {
         foreignBlockerCount: Int = 0,
         isGuardOverrideOn: Bool = false,
         isClamshellArmed: Bool = false,
-        memory: MemoryReading? = nil
+        memory: MemoryReading? = nil,
+        isSessionReadStale: Bool = false
     ) {
         self.isAwakeHeld = isAwakeHeld
         self.isAssertionActive = isAssertionActive
@@ -150,6 +157,7 @@ public struct RuntimeSnapshot: Codable, Sendable {
         self.isGuardOverrideOn = isGuardOverrideOn
         self.isClamshellArmed = isClamshellArmed
         self.memory = memory
+        self.isSessionReadStale = isSessionReadStale
     }
 
     /// Decoded key by key with a fallback, for the same reason `Setting` is.
@@ -186,6 +194,7 @@ public struct RuntimeSnapshot: Codable, Sendable {
         isGuardOverrideOn = try container.decodeIfPresent(Bool.self, forKey: .isGuardOverrideOn) ?? false
         isClamshellArmed = try container.decodeIfPresent(Bool.self, forKey: .isClamshellArmed) ?? false
         memory = try container.decodeIfPresent(MemoryReading.self, forKey: .memory)
+        isSessionReadStale = try container.decodeIfPresent(Bool.self, forKey: .isSessionReadStale) ?? false
     }
 
     public var runtimeSecond: Int {

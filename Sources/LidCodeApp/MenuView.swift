@@ -40,7 +40,6 @@ struct MenuView: View {
                         meterSection
                     }.padding(14).dashboardCard()
                     ProviderDashboard(model: model)
-                    sessionSection
                     memorySection
                 case .about:
                     Text("Lidcode \(LidCodeVersion.current)").font(.title3)
@@ -388,74 +387,6 @@ struct MenuView: View {
             onInteracting: { model.isInteracting = $0 })
     }
 
-    // MARK: - Session list (C1, C2, C11)
-
-    @ViewBuilder
-    private var sessionSection: some View {
-        let sessions = snapshot.agentSession.sessions
-        let active = sessions.filter { $0.status == .running }
-        let waiting = sessions.filter { $0.status == .blocked }
-        let errors = sessions.filter { $0.status == .error }
-
-        if !active.isEmpty || !waiting.isEmpty || !errors.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                sessionGroup(label: "ACTIVE", sessions: active, dotColor: .blue)
-                sessionGroup(label: "WAITING", sessions: waiting, dotColor: Color(nsColor: .systemOrange))
-                sessionGroup(label: "ERROR", sessions: errors, dotColor: .red)
-            }
-        }
-    }
-
-    /// One group of sessions with a small uppercase label. Omitted entirely when empty.
-    @ViewBuilder
-    private func sessionGroup(label: String, sessions: [AgentSessionInfo], dotColor: Color) -> some View {
-        if !sessions.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .kerning(0.3)
-
-                // Cap at 6 visible rows + "+N more" (C1/C11 spec cap ~6)
-                let visible = Array(sessions.prefix(6))
-                let extra = sessions.count - 6
-
-                ForEach(visible) { session in
-                    sessionRow(session: session, dotColor: dotColor)
-                }
-
-                if extra > 0 {
-                    Text("+\(extra) more")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .frame(height: 16)
-                }
-            }
-        }
-    }
-
-    private func sessionRow(session: AgentSessionInfo, dotColor: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-
-            Text(session.title)
-                .font(.system(size: 11))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 4)
-
-            Text(relativeTime(session.statusChangedAt))
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.secondary)
-                // Fixed width so timestamps don't cause row-width jitter
-                .frame(minWidth: 44, alignment: .trailing)
-        }
-        .frame(height: 18)
-    }
-
     // MARK: - Foreign blocker line (C12)
 
     @ViewBuilder
@@ -469,15 +400,6 @@ struct MenuView: View {
                 .frame(height: 14, alignment: .leading)
                 .help("Parsed from pmset -g assertions. Claude Code spawns caffeinate -i per session.")
         }
-    }
-
-    // MARK: - Relative time helper
-
-    private func relativeTime(_ date: Date, from now: Date = Date()) -> String {
-        let s = Int(now.timeIntervalSince(date))
-        if s < 60 { return "just now" }
-        if s < 3600 { return "\(s / 60)m ago" }
-        return "\(s / 3600)h ago"
     }
 }
 

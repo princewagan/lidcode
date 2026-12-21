@@ -51,6 +51,29 @@ struct SettingSection: View {
                     set: { model.updateSetting(SettingPatch(isWarpIntegrationOn: $0)) }
                 ))
                 .help("Use local Warp activity to detect running work.")
+
+                Divider().opacity(0.5)
+
+                Toggle("Turn off lid-closed mode when sessions finish", isOn: Binding(
+                    get: { setting.isLidOffWhenDoneOn },
+                    set: { model.updateSetting(SettingPatch(isLidOffWhenDoneOn: $0)) }
+                ))
+                .help("Once every running Claude/Codex session has finished, disarm closed-lid protection on its own.")
+
+                Toggle("Alert when a session finishes or needs you", isOn: Binding(
+                    get: { setting.isSessionAlertsOn },
+                    set: { model.updateSetting(SettingPatch(isSessionAlertsOn: $0)) }
+                ))
+
+                Toggle("Alert near usage limits", isOn: Binding(
+                    get: { setting.isUsageAlertsOn },
+                    set: { model.updateSetting(SettingPatch(isUsageAlertsOn: $0)) }
+                ))
+
+                Toggle("Warn before lid-closed protection ends", isOn: Binding(
+                    get: { setting.isLidEndingAlertOn },
+                    set: { model.updateSetting(SettingPatch(isLidEndingAlertOn: $0)) }
+                ))
             }
         }
         .font(.system(size: 11))

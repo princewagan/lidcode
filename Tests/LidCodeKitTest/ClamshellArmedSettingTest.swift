@@ -73,6 +73,32 @@ final class ClamshellArmedSettingTest: XCTestCase {
         XCTAssertFalse(decoded.isDimOnLidCloseOn)
     }
 
+    // MARK: - isClamshellKeepUntilTimer (Amendment 3, review #2, Medium #3)
+    //
+    // Without this field, a "keep until timer" opt-out was memory-only on
+    // `LidCodeRuntime` — any relaunch (the watchdog's own automatic ones
+    // included) silently lost the opt-out, so auto-off-when-done applied to
+    // an arm that had explicitly asked to be exempt from it.
+
+    func testClamshellKeepUntilTimerDefaultsToFalse() {
+        XCTAssertFalse(Setting.default.isClamshellKeepUntilTimer)
+    }
+
+    func testClamshellKeepUntilTimerRoundTripsThroughJson() throws {
+        var setting = Setting.default
+        setting.isClamshellKeepUntilTimer = true
+        let data = try JSONEncoder().encode(setting)
+        let decoded = try JSONDecoder().decode(Setting.self, from: data)
+        XCTAssertTrue(decoded.isClamshellKeepUntilTimer)
+    }
+
+    /// A settings file written before this field existed must decode to the
+    /// default (`false`), not throw.
+    func testOlderFileWithoutKeepUntilTimerKeyDecodesToDefault() throws {
+        let decoded = try JSONDecoder().decode(Setting.self, from: Data("{}".utf8))
+        XCTAssertFalse(decoded.isClamshellKeepUntilTimer)
+    }
+
     // MARK: - normalized() leaves the new fields alone
 
     func testNormalizedDoesNotTouchClamshellArmed() {

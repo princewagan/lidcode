@@ -11,6 +11,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var setting: Setting = .default
     @Published var alert: String?
 
+    /// Fired at most once per stall episode, after the runtime's watchdog has
+    /// confirmed (three consecutive 15s sweeps) that no tick has completed in
+    /// ~90s. `AppDelegate` sets this to its own `restartApp()` — the only place
+    /// `LidCodeKit`'s AppKit-free runtime cannot reach directly.
+    var onNeedsRestart: (() -> Void)?
+
     /// Whether the settings drawer is open. This lives here rather than as `@State` in
     /// the view because the window has to resize itself when it opens, and the panel
     /// controller can only see state it can subscribe to. Keeping it here also means a
@@ -127,16 +133,27 @@ final class AppModel: ObservableObject {
         let previous = snapshot.usage
         isRefreshingUsage = true
         usageTask = Task { [weak self] in
+            // `defer` rather than the end of the `guard` chain below: the flag must
+            // clear even when the collection pass times out, is cancelled mid-flight
+            // by a subsequent `refreshUsage()` call, or the result comes back nil.
+            // Without this, a single hung collection pass left `isRefreshingUsage`
+            // stuck `true` forever, which silently skipped every future scheduled
+            // refresh in `start()`'s 300s timer loop.
+            defer {
+                Task { @MainActor [weak self] in
+                    guard let self, self.usageGeneration == generation else { return }
+                    self.isRefreshingUsage = false
+                }
+            }
             let result = await Task.detached(priority: .utility) {
-                await AIUsageCollector.collect(configured, previous: previous)
+                await AIUsageCollector.collectBounded(configured, previous: previous)
             }.value
-            guard let self, !Task.isCancelled, self.usageGeneration == generation else { return }
+            guard let self, !Task.isCancelled, self.usageGeneration == generation, let result else { return }
             do {
                 try AIUsageCollector.write(result)
                 self.snapshot.usage = result
                 self.lastUsageRefresh = result.fetchedAt
             } catch { self.profileError = "Could not save usage. Check ~/.lidcode permissions." }
-            self.isRefreshingUsage = false
         }
     }
 
@@ -186,6 +203,21 @@ final class AppModel: ObservableObject {
                 self?.notify(message)
             }
         }
+        runtime.onConfirmedStall = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.onNeedsRestart?()
+            }
+        }
+    }
+
+    /// Wires the main-thread-stall callback directly, bypassing `@MainActor` entirely
+    /// on purpose: this fires precisely when the main thread/run loop is not
+    /// responding to anything, including queued `Task { @MainActor }` work — the same
+    /// hop `onConfirmedStall` above relies on. `nonisolated` because `runtime` is
+    /// itself `nonisolated`; the handler the caller supplies must not touch any
+    /// `@MainActor` state and must be safe to run on `LidCodeRuntime`'s watchdog queue.
+    nonisolated func onMainThreadStall(_ handler: @escaping @Sendable () -> Void) {
+        runtime.onConfirmedMainThreadStall = handler
     }
 
     func start() {
@@ -391,7 +423,9 @@ final class AppModel: ObservableObject {
         isInstallingHelper = true
         alert = nil
         do {
-            try HelperInstaller.install()
+            try HelperInstaller.install(
+                willBlockMainThread: { [runtime] in runtime.pauseMainThreadWatchdog() },
+                didUnblockMainThread: { [runtime] in runtime.resumeMainThreadWatchdog() })
             isHelperReady = true
             // The daemon is new, so the health panel's helper row is stale.
             runtime.refreshHealth()
@@ -426,9 +460,15 @@ final class AppModel: ObservableObject {
         try? LidCodePath.ensureSupportDirectory()
         let server = LineSocketServer(path: LidCodePath.appSocket.path) { [weak self] line in
             guard let self else { return nil }
-            let request = (try? Wire.decode(AppRequest.self, from: line)) ?? .status
-            let response = self.handleSync(request)
-            return try? Wire.encoder.encode(response)
+            // An undecodable payload gets an explicit `.failed` (review #2,
+            // High #2), not a silent `.status` — see `Wire.decodeRequestOrFailure`.
+            switch Wire.decodeRequestOrFailure(from: line) {
+            case .failure(let failureResponse):
+                return try? Wire.encoder.encode(failureResponse)
+            case .request(let request):
+                let response = self.handleSync(request)
+                return try? Wire.encoder.encode(response)
+            }
         }
         do {
             try server.start(mode: 0o600)
@@ -459,13 +499,20 @@ final class AppModel: ObservableObject {
             runtime.endHold(reason: .userStopped)
             return .ok("keep-awake off")
 
-        case .clamshell(let isOn, let second, let mode):
+        case .clamshell(let isOn, let second, let mode, let keepUntilTimer):
             do {
                 // The *blocking* form on purpose. This runs on the CLI's own connection
                 // queue, never on main, and `lidcode lid on` has to be able to print the
                 // failure — a command that returns "ok" before the root helper has agreed
                 // is a lie a script will act on.
-                try runtime.setClamshellBlocking(isOn, second: second, mode: mode)
+                //
+                // `keepUntilTimer ?? true` (review #2, High #2): a missing key —
+                // an already-installed CLI predating this field — decodes to
+                // `nil` here, which is treated as `true` (the CLI's documented
+                // fixed-duration contract), not as `false` (auto-off applies).
+                // A current CLI/MCP always sends an explicit value, so this
+                // only ever matters for that one legacy-payload case.
+                try runtime.setClamshellBlocking(isOn, second: second, mode: mode, keepUntilTimer: keepUntilTimer ?? true)
                 return .ok("closed-lid \(isOn ? "on" : "off")")
             } catch {
                 return .failed(error.localizedDescription)
@@ -527,6 +574,9 @@ final class AppModel: ObservableObject {
 
         case .recentLog(let limit):
             return .log(runtime.recentLog(limit: limit))
+
+        case .alerts(let limit):
+            return .alertLog(runtime.recentAlert(limit: limit))
 
         case .health:
             // Blocks this connection's queue until the sweep lands — see `healthNow`.

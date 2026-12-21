@@ -62,6 +62,7 @@ func report(_ response: AppResponse) {
     case .text(let line):       line.forEach(out)
     case .snapshot(let snap):   printSnapshot(snap)
     case .log(let entry):       entry.forEach { printEntry($0) }
+    case .alertLog(let entry):  entry.forEach { printAlert($0) }
     }
 }
 
@@ -98,6 +99,10 @@ func printEntry(_ entry: LogEntry) {
     if let percent = entry.batteryPercent { line += "  [battery \(percent)%]" }
     if let thermal = entry.thermal, thermal != .nominal { line += "  [\(thermal.display)]" }
     out(line)
+}
+
+func printAlert(_ event: AlertEvent) {
+    out("\(stamp.string(from: event.at))  \(event.kind.rawValue)  \(event.message)")
 }
 
 // MARK: - `lidcode -- <command>`
@@ -237,6 +242,8 @@ guard let command = argument.first else {
       lidcode release <token> | --key K
       lidcode lease                      what is currently claimed
       lidcode log [-n 20]                why sessions started and stopped
+      lidcode alerts [-n 20]             session/usage/lid-ending alerts fired
+      lidcode mcp                       run as an MCP server for Claude Code (stdio)
       lidcode -- <command>               hold for exactly one command
       lidcode setting                    show thresholds
       lidcode set --soft-battery 25 --idle-release 5m --charging-only on
@@ -311,7 +318,7 @@ case "stop":
 
 case "lid":
     guard let state = rest.first, state == "on" || state == "off" else {
-        fail("usage: lidcode lid on|off [--timer 8h] [--mode manual|smart]")
+        fail("usage: lidcode lid on|off [--timer 8h] [--mode manual|smart] [--auto-off-when-done on|off]")
     }
     // Default to .manual so `lidcode lid on --timer 8h` keeps disablesleep for the
     // full timer regardless of agent activity. Without this the shared default of
@@ -319,7 +326,12 @@ case "lid":
     // (~600 s) — making the timer meaningless for non-agent use. An explicit
     // `--mode smart` still honours the caller's intent.
     let lidMode = HoldMode(rawValue: flagValue("--mode", in: rest) ?? "manual") ?? .manual
-    report(send(.clamshell(isOn: state == "on", second: second, mode: lidMode)))
+    // CLI's documented contract is "the timer is not affected by session activity",
+    // so auto-off-when-done is opted OUT by default here (keepUntilTimer: true) —
+    // the inverse default from the menu UI and MCP. `--auto-off-when-done on` opts
+    // this specific arm in. (Amendment 2, review #1.)
+    let autoOffWhenDoneRequested = flagValue("--auto-off-when-done", in: rest).map { $0 == "on" || $0 == "true" } ?? false
+    report(send(.clamshell(isOn: state == "on", second: second, mode: lidMode, keepUntilTimer: !autoOffWhenDoneRequested)))
 
 case "autowatch":
     guard let state = rest.first else { fail("usage: lidcode autowatch on|off|toggle") }
@@ -370,6 +382,10 @@ case "log":
     let limit = flagValue("-n", in: rest).flatMap(Int.init) ?? 20
     report(send(.recentLog(limit: limit)))
 
+case "alerts":
+    let limit = flagValue("-n", in: rest).flatMap(Int.init) ?? 20
+    report(send(.alerts(limit: limit)))
+
 case "setting":
     report(send(.settingList))
 
@@ -390,10 +406,41 @@ case "set":
     }
     patch.holdSecond = flagValue("--hold", in: rest).flatMap(parseSecond)
     patch.sustainedHeatSecond = flagValue("--sustained-heat", in: rest).flatMap(parseSecond)
+    // Everyday on/off preferences for these live in the Settings drawer
+    // (`SettingSection.swift`); these flags are the tunable-threshold surface, per
+    // the same split every other technical threshold in this command already uses.
+    if let sessionAlerts = flagValue("--session-alerts", in: rest) {
+        patch.isSessionAlertsOn = sessionAlerts == "on" || sessionAlerts == "true"
+    }
+    if let usageAlerts = flagValue("--usage-alerts", in: rest) {
+        patch.isUsageAlertsOn = usageAlerts == "on" || usageAlerts == "true"
+    }
+    if let lidEndingAlert = flagValue("--lid-ending-alert", in: rest) {
+        patch.isLidEndingAlertOn = lidEndingAlert == "on" || lidEndingAlert == "true"
+    }
+    // A bare number here is minutes directly (`--lid-ending-lead 15` = 15
+    // minutes) — this flag's natural unit IS minutes, unlike every other
+    // duration flag on this command whose natural unit is seconds. Routing a
+    // bare "15" through the generic `parseSecond` (as the previous version
+    // did) read it as 15 SECONDS, divided by 60, landing on 0 and silently
+    // clamping to the 1-minute floor — a real bug, not just a surprising
+    // default (review, Low). A unit suffix ("15m", "1h") still works via
+    // `parseSecond`, matching the usage text below.
+    if let rawLead = flagValue("--lid-ending-lead", in: rest) {
+        patch.lidEndingLeadMinute = Int(rawLead) ?? parseSecond(rawLead).map { $0 / 60 }
+    }
+    patch.usageWarnPercent = flagValue("--usage-warn", in: rest).flatMap(Int.init)
+    patch.usageCriticalPercent = flagValue("--usage-critical", in: rest).flatMap(Int.init)
+    if let lidOffWhenDone = flagValue("--lid-off-when-done", in: rest) {
+        patch.isLidOffWhenDoneOn = lidOffWhenDone == "on" || lidOffWhenDone == "true"
+    }
     guard !patch.isEmpty else {
         fail("usage: lidcode set [--soft-battery 25] [--hard-battery 5] [--idle-release 5m] "
              + "[--thermal-ceiling serious] [--charging-only on|off] [--network-probe on|off] "
-             + "[--dim-on-lid-close on|off] [--hold 4h] [--sustained-heat 15m]")
+             + "[--dim-on-lid-close on|off] [--hold 4h] [--sustained-heat 15m] "
+             + "[--session-alerts on|off] [--usage-alerts on|off] [--lid-ending-alert on|off] "
+             + "[--lid-ending-lead 15m] [--usage-warn 80] [--usage-critical 95] "
+             + "[--lid-off-when-done on|off]")
     }
     report(send(.updateSetting(patch)))
 
@@ -402,6 +449,12 @@ case "hook":
 
 case "doctor":
     Doctor.run()
+
+// No argument parsing: `claude mcp add` invokes the binary directly with no flags
+// for a stdio server. stdout carries only JSON-RPC lines from here on — see
+// `McpServer`'s own doc comment for why nothing else may ever print to it.
+case "mcp":
+    McpServer.runStdio()
 
 case "--version", "-v", "version":
     out(cliVersion)

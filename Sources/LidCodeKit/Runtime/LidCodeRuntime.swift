@@ -68,6 +68,130 @@ public final class LidCodeRuntime: @unchecked Sendable {
     private var watchdogTimer: DispatchSourceTimer?
     /// Watchdog-owned, so a stall is announced once rather than every 15 seconds.
     private var isStallReported = false
+    /// How many consecutive 15s watchdog sweeps have found the runtime stalled.
+    /// Reset to 0 the moment a sweep finds it not stalled. `onConfirmedStall` fires
+    /// once per episode, at the third consecutive stalled sweep.
+    private var stallConfirmCount = 0
+    /// Set once per queue-stall episode, right after `onConfirmedStall` fires, so the
+    /// 15s-later safety-net check (`scheduleQueueStallEscalation`) is only ever
+    /// scheduled once per episode rather than once per sweep.
+    private var queueStallEscalationScheduled = false
+    /// Set once a main-thread-stall relaunch has actually been attempted for the
+    /// current episode, so a lid-closed deferral (which re-checks every sweep) does
+    /// not fire the callback more than once once the defer condition finally clears.
+    private var isMainStallFired = false
+    /// Set once the "main-thread relaunch deferred: lid-closed protection is
+    /// active" log line has run for the current deferral episode, so a sweep
+    /// every 15s does not flood the 200-entry activity log overnight with the
+    /// same line (review #2, Low).
+    private var hasLoggedMainThreadDeferThisEpisode = false
+    /// True once a `RelaunchLimiter` slot has already been recorded for the
+    /// CURRENT stall episode — reset only once both the queue and the main
+    /// thread have recovered. Review #2, Medium #6: a genuine double stall
+    /// (runtime queue AND main thread both wedged at once) used to consume
+    /// TWO slots for what is really one relaunch episode — `fireConfirmedStall`
+    /// records one for its (silently useless, since main cannot run the
+    /// `@MainActor` hop) attempt, then 15s later
+    /// `performQueueStallEscalationCheck` records a SECOND one for the
+    /// relaunch that actually runs. A second genuine stall within the same
+    /// hour was then denied by the cap while the first one was still wedged.
+    /// `fireConfirmedStall`/`fireConfirmedMainThreadStall` now share this one
+    /// flag, so only the first of them to run for a given episode consumes
+    /// the limiter's slot.
+    private var hasConsumedRelaunchSlotThisEpisode = false
+    /// Caps automatic relaunches to `RelaunchLimiter.maxPerHour` so a persistent,
+    /// unfixable root cause cannot relaunch the app every ~90s forever. Injectable so
+    /// a test can point it at a scratch file instead of the real `~/.lidcode`.
+    private let relaunchLimiter: RelaunchLimiter
+    /// So the "relaunch capped" log line and notification fire once per capped
+    /// episode rather than on every watchdog sweep while still capped.
+    private var isRelaunchCappedReported = false
+
+    /// When the main thread last answered a watchdog heartbeat. Written only from the
+    /// main thread (inside `recordMainBeat`, scheduled via `mainScheduler`); read only
+    /// from `watchdogQueue`. The lock is what makes that cross-thread read/write safe —
+    /// the same reason `cacheLock` exists for `cachedTickAt`.
+    private let mainBeatLock = NSLock()
+    private var lastMainBeatAt: Date?
+    /// The same heartbeat timestamp as `lastMainBeatAt`, in `ProcessInfo.systemUptime`
+    /// terms rather than wall-clock `Date`. `systemUptime` does not advance while the
+    /// machine is asleep, so a sleep that spans several watchdog sweeps cannot read as
+    /// "the main thread didn't answer for 90s" the way a `Date`-based age would
+    /// (review #7). This is the value the stall-confirmation math actually uses;
+    /// `lastMainBeatAt` is kept only for log-line readability.
+    private var lastMainBeatUptime: TimeInterval?
+    /// While non-nil and in the future (in `systemUptime` terms), the main-thread
+    /// watchdog is told to treat the main thread as healthy regardless of whether it
+    /// is actually answering. Sole purpose: `HelperInstaller.install()` runs a
+    /// synchronous admin-authorization `NSAppleScript` call on the main thread, which
+    /// can legitimately sit for 90-100+s with a password prompt up — exactly the
+    /// window the watchdog would otherwise call a confirmed stall and kill the app
+    /// mid-install (review #2). Capped by `pauseMainThreadWatchdog` itself.
+    private var mainThreadWatchdogPausedUntilUptime: TimeInterval?
+    /// How many consecutive 15s sweeps have found the main thread unresponsive to its
+    /// heartbeat ping. Mirrors `stallConfirmCount`'s shape exactly, for the same reason:
+    /// one slow-but-real main-thread hiccup must not trip this, only a thread that is
+    /// genuinely wedged for ~90s straight.
+    private var mainStallConfirmCount = 0
+    private var isMainStallReported = false
+    /// Posts a heartbeat ping to "the main thread" and injectable so a test can simulate
+    /// a main thread that never answers (a plain no-op closure) without needing a real
+    /// wedged run loop. Production always posts to the real main queue.
+    private let mainScheduler: (@escaping () -> Void) -> Void
+
+    /// Where session/title/warp.sqlite/usage file I/O actually runs. Deliberately
+    /// concurrent, not serial: if one read wedges on a locked file, the NEXT tick's
+    /// read must still be able to start and finish on a different thread, or the
+    /// stall becomes permanent instead of merely stale. `queue` never blocks here —
+    /// see `readSessionBounded`/`readUsageBounded`.
+    private let fileReaderQueue = DispatchQueue(label: "com.lidcode.runtime.filereader", attributes: .concurrent)
+    /// Longest a SINGLE tick will wait for a fresh session or usage read before
+    /// reusing the last one. Two seconds, not a whole tick interval (review #3's
+    /// "wait 1-2s not 20s") — how long a slow-but-real read is allowed to keep
+    /// running is now governed separately by the in-flight guard below, which
+    /// lets the read itself keep going on `fileReaderQueue` past this tick's own
+    /// wait without a second tick piling a second read on top of it.
+    public static let sessionReadTimeoutSecond: TimeInterval = 2
+    /// True while the most recent session read did not complete inside
+    /// `sessionReadTimeoutSecond` and the tick is showing the last known-good value.
+    private var isSessionReadStale = false
+    /// True while a session read is still running on `fileReaderQueue` from an
+    /// earlier tick. Queue-confined (only ever touched from `queue`, including
+    /// from the completion handoff below, which re-enters `queue` to flip it).
+    /// Review #3: the previous version's doc comment claimed "one read in flight"
+    /// but never actually tracked it — every tick whose wait timed out still
+    /// started ANOTHER read underneath the still-running one, and at ~3
+    /// reads/minute during a sustained wedge this starved `ShellCommand`'s
+    /// constrained-thread pool within about 20 minutes.
+    private var isSessionReadInFlight = false
+    /// A result that finished on `fileReaderQueue` AFTER the tick that started it
+    /// already gave up waiting. Consumed by the NEXT tick's `readSessionBounded`
+    /// call, rather than being silently discarded the way the previous version
+    /// discarded it (review #3's "a late result is stored under a lock for the
+    /// next tick" — stored here under `queue`-confinement rather than a separate
+    /// lock, since the write is hopped onto `queue` specifically so it needs no
+    /// lock of its own).
+    private var pendingSessionResult: AgentSessionSnapshot?
+    /// When the most recent CONSECUTIVE run of failed/timed-out/in-flight session
+    /// reads began. `nil` whenever the last read actually landed. This is
+    /// deliberately a different concept from `isSessionReadStale` (which just
+    /// means "this tick's read did not land") — it tracks how long the data has
+    /// been unreliable continuously, which is what the keep-awake exclusion below
+    /// needs to decide "has this gone on long enough to stop trusting it".
+    private var sessionDataStaleSince: Date?
+    /// Once session data has been stale for longer than this, its `.running`
+    /// (and `.blocked`) sessions stop counting toward keep-awake and auto-off
+    /// entirely (review #3: a frozen `.running` snapshot could otherwise keep the
+    /// Mac awake on nothing but stale data for up to the multi-hour session cap).
+    /// Three minutes: comfortably past one merely-slow read, short enough that a
+    /// genuinely wedged reader cannot hold the Mac awake for long on stale data.
+    public static let sessionStaleKeepAwakeThresholdSecond: TimeInterval = 180
+    /// Same in-flight tracking as `isSessionReadInFlight`, for the usage reader.
+    private var isUsageReadInFlight = false
+    /// Same late-result handoff as `pendingSessionResult`, for the usage reader.
+    /// A nested optional: `.some(nil)` is a real result ("usage is unavailable"),
+    /// distinct from `.none` ("no pending result at all").
+    private var pendingUsageResult: ClaudeUsage??
 
     private let assertion = PowerAssertion()
     private let registry = LeaseRegistry()
@@ -75,6 +199,14 @@ public final class LidCodeRuntime: @unchecked Sendable {
     private let log: ActivityLog
     private var watcher: ProcessWatcher
     private let history = MetricHistory()
+    /// Session-complete/waiting/errored, usage-threshold, and lid-ending-soon alert
+    /// detection — `evaluate()` is called once per tick, only from `queue`.
+    /// `recent(limit:)` (reached via `recentAlert`) is the one exception, and
+    /// has its own internal lock around the ring buffer rather than going
+    /// through `queue.sync` (review #9) — a stalled queue must never be able
+    /// to block the one CLI command most likely to be reached for while
+    /// suspecting exactly that.
+    private let alertMonitor: AlertMonitor
     private let networkPath = NetworkPathObserver()
     /// `lazy` only because it needs `networkPath`, which is not available to a stored
     /// initializer. Touched exclusively from `queue`.
@@ -138,7 +270,7 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// Both readers are internally cached and cost ~0.05 ms on a cache hit, but both
     /// touch the filesystem — so they are read here, on the queue, and never from the
     /// main thread. The results ride out through the snapshot like everything else.
-    private let sessionReader: AgentSessionReader
+    private let sessionReader: AgentSessionReading
     private var agentSession: AgentSessionSnapshot = .empty
     /// A deterministic session source for runtime tests. Production always reads the
     /// live session log; a test that explicitly injects a snapshot must retain it across
@@ -157,9 +289,33 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// go to `.finished` and a new `.running` session begins.
     private var cooldownUntil: Date?
 
+    /// When every tracked session most recently went from "at least one running" to
+    /// "none running", while closed-lid mode was armed and active. `nil` whenever a
+    /// session is running, or auto-off is not currently eligible to engage at all.
+    /// See the auto-off-when-done block in `tick()`.
+    private var allSessionsFinishedSince: Date?
+    /// How long every session must stay finished before auto-off disarms closed-lid
+    /// mode. Longer than one `activityWindow + activityGrace` cycle (75s,
+    /// `AgentSessionReader.swift`) so a session that is merely between turns — not
+    /// actually finished — cannot trip this; short enough to still be useful.
+    public static let autoOffGraceSecond: TimeInterval = 90
+
     /// Previous `agentSession.activeCount` — used to detect "zero → nonzero" transitions
     /// that clear the post-timer cooldown.
     private var previousActiveCount: Int = 0
+
+    /// Set `false` on every arm (menu toggle, `lidcode lid on`, or `lidcode_lid`) and
+    /// flipped `true` the first time real work (a `.running`/`.blocked` session or a
+    /// non-process lease) is observed while armed. Auto-off-when-done's grace clock is
+    /// never allowed to start until this is `true` — otherwise arming lid mode and
+    /// starting a session two minutes later would already be eligible to auto-off
+    /// during those first two minutes, which is exactly the false-disarm the review
+    /// (Critical #1) reported. See the auto-off block in `tick()`.
+    private var hasSeenWorkSinceArm = false
+    /// Set at arm time from the caller's explicit "keep until timer" opt-out. When
+    /// `true`, auto-off-when-done never applies to this arm regardless of the
+    /// `isLidOffWhenDoneOn` setting — the user asked for a fixed-duration hold.
+    private var isClamshellKeepUntilTimer = false
 
     /// Timestamp of the last tick in which `readThermal()` returned a non-nil `celsius`.
     /// Used to compute `isCelsiusStale` in `makeSnapshot()`.
@@ -217,11 +373,45 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// `isStalled` is computed by the reader rather than stored: a queue that has
     /// stopped running cannot set a flag saying it has stopped running.
     private var cachedTickAt: Date?
+    /// Same moment as `cachedTickAt`, in `ProcessInfo.systemUptime` terms. The
+    /// watchdog's stall-confirmation math (`isStalledByUptime`) reads this one, not
+    /// `cachedTickAt`, specifically because `systemUptime` does not advance during
+    /// sleep — a `Date`-based age can make three separate short DarkWakes separated
+    /// by real sleep look like one continuous 90s stall (review #7). `cachedTickAt`
+    /// is kept for the public `lastTickAt`/`isStalled` API and log-line readability.
+    private var cachedTickUptime: TimeInterval?
 
     /// Fired on every state change so the menu bar can redraw.
     public var onChange: ((RuntimeSnapshot) -> Void)?
     /// Fired for user-visible safety events. The app turns these into notifications.
     public var onAlert: ((String) -> Void)?
+    /// Fired at most once per stall episode, after the stall has been confirmed on
+    /// three consecutive watchdog sweeps (~90s of no completed tick in total — well
+    /// past every bounded reader's own timeout, so a slow-but-real tick never trips
+    /// this). The caller is expected to relaunch the process; `LidCodeKit` has no
+    /// AppKit dependency and cannot do that itself.
+    ///
+    /// This path assumes the main thread is still able to run queued work (the queue
+    /// that is stalled here is the runtime's own `queue`, not the main run loop) — a
+    /// caller normally hops to the main actor to run a graceful AppKit-level restart.
+    /// See `onConfirmedMainThreadStall` for the case where that assumption is false.
+    public var onConfirmedStall: (() -> Void)?
+
+    /// Fired at most once per stall episode when the **main thread itself** has not
+    /// answered a heartbeat ping for ~90s (three confirmed 15s watchdog sweeps) — the
+    /// "click the menu bar item and nothing opens" freeze, which the runtime-queue
+    /// stall check above cannot see at all, since `queue` can be ticking away fine
+    /// while AppKit's run loop is the thing that is wedged.
+    ///
+    /// Fired synchronously on `watchdogQueue`. The handler **must not** assume the
+    /// main thread can run anything — including a `Task { @MainActor }` hop — because
+    /// that is exactly the thing this callback exists to route around. It is also
+    /// fired as a safety net for a confirmed *queue* stall whose graceful restart
+    /// (via `onConfirmedStall`) did not actually take effect within 15s, on the theory
+    /// that the only way that restart could silently fail is if the main thread was
+    /// also wedged. `LidCodeKit` has no AppKit dependency and cannot relaunch anything
+    /// itself; the caller is expected to spawn a detached relaunch and exit.
+    public var onConfirmedMainThreadStall: (() -> Void)?
 
     /// Injected so the loop can be driven deterministically in a test. The safety
     /// rules are the whole product, and "release, then let auto-watch re-acquire two
@@ -230,6 +420,10 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// hold. Testing that requires being able to say what the battery is.
     private let readBattery: () -> BatteryReading
     private let readThermal: () -> ThermalReading
+    /// Injected so a hung usage read can be driven deterministically in a test, the
+    /// same way `readBattery`/`readThermal` are. Production always reads the live
+    /// `~/.lidcode/usage.json`.
+    private let readUsage: () -> ClaudeUsage?
 
     public init(
         setting: Setting = .load(),
@@ -237,11 +431,19 @@ public final class LidCodeRuntime: @unchecked Sendable {
         helper: HelperClient = HelperClient(),
         battery: @escaping () -> BatteryReading = BatteryReader.read,
         thermal: @escaping () -> ThermalReading = ThermalReader.read,
-        sessionReader: AgentSessionReader = AgentSessionReader()
+        sessionReader: AgentSessionReading = AgentSessionReader(),
+        usage: @escaping () -> ClaudeUsage? = { ClaudeUsageReader.read() },
+        mainScheduler: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
+        relaunchLimiter: RelaunchLimiter = RelaunchLimiter(),
+        alertMonitor: AlertMonitor = AlertMonitor()
     ) {
         let normalized = setting.normalized()
         self.readBattery = battery
         self.readThermal = thermal
+        self.readUsage = usage
+        self.mainScheduler = mainScheduler
+        self.relaunchLimiter = relaunchLimiter
+        self.alertMonitor = alertMonitor
         self.setting = normalized
         self.cachedSetting = normalized
         self.governor = SafetyGovernor(setting: normalized)
@@ -305,6 +507,11 @@ public final class LidCodeRuntime: @unchecked Sendable {
                     // and the next beginHoldLocked then fires `if isClamshellArmed {
                     // setClamshellLocked(true) }` for a session the user never armed.
                     self.isClamshellArmed = self.setting.isClamshellArmed
+                    // Review #2, Medium #3: restored alongside isClamshellArmed,
+                    // from the same persisted setting — otherwise an opted-out
+                    // arm's exemption from auto-off-when-done was silently lost
+                    // across this exact restart path.
+                    self.isClamshellKeepUntilTimer = self.setting.isClamshellKeepUntilTimer
                 }
             }
 
@@ -368,9 +575,119 @@ public final class LidCodeRuntime: @unchecked Sendable {
         }
     }
 
+    /// Clears every watchdog confirm-counter and escalation flag, on the watchdog's
+    /// own queue. Called after a sleep/wake cycle (review #7) so confirm-count
+    /// progress accumulated before the sleep — which the systemUptime-based math
+    /// already mostly neutralizes, but a sweep landing right at the sleep/wake
+    /// boundary could still partially count — cannot carry into the post-wake state
+    /// and produce a false "confirmed" stall on the next sweep or two.
+    private func resetWatchdogAfterWake() {
+        watchdogQueue.async { [weak self] in
+            guard let self else { return }
+            self.stallConfirmCount = 0
+            self.isStallReported = false
+            self.queueStallEscalationScheduled = false
+            self.mainStallConfirmCount = 0
+            self.isMainStallReported = false
+            self.isMainStallFired = false
+        }
+    }
+
     private func checkForStall() {
-        let stalled = isStalled
-        guard stalled != isStallReported else { return }
+        // Ping the main thread every sweep. On a healthy run loop this lands within
+        // microseconds; on a wedged one it simply never runs, and `lastMainBeatAt`
+        // keeps aging — that aging IS the detection mechanism, and posting it costs
+        // nothing on the common (healthy) path.
+        mainScheduler { [weak self] in self?.recordMainBeat() }
+
+        let stalled = isStalledByUptime
+        if stalled {
+            stallConfirmCount += 1
+        } else {
+            stallConfirmCount = 0
+            queueStallEscalationScheduled = false
+        }
+
+        // The shared relaunch-cap slot (review #2, Medium #6) resets only once
+        // BOTH the queue and the main thread are confirmed healthy again — not
+        // on either one alone, so a still-ongoing stall on one side cannot get
+        // a second slot just because the other side briefly looked fine on one
+        // sweep.
+        if !stalled && !isMainThreadStalled {
+            hasConsumedRelaunchSlotThisEpisode = false
+        }
+
+        if isMainThreadWatchdogPaused {
+            // Main is knowingly blocked (e.g. `HelperInstaller`'s synchronous admin
+            // prompt) — treat it as healthy for the duration rather than confirming a
+            // stall against code that is blocked on purpose. See
+            // `pauseMainThreadWatchdog`.
+            mainStallConfirmCount = 0
+            isMainStallReported = false
+            isMainStallFired = false
+        } else {
+            let mainStalled = isMainThreadStalled
+            if mainStalled {
+                mainStallConfirmCount += 1
+            } else {
+                mainStallConfirmCount = 0
+            }
+            if mainStalled, mainStallConfirmCount >= 3 {
+                if !isMainStallReported {
+                    isMainStallReported = true
+                    log.append(LogEntry(
+                        kind: .note,
+                        detail: "main thread unresponsive: no heartbeat answered for ~\(Int(Self.stallAfterSecond))s"))
+                }
+                if !isMainStallFired {
+                    if isClosedLidProtectionActive {
+                        // Deferred, not skipped: re-checked every sweep below via the
+                        // same `!isMainStallFired` guard, so the relaunch fires the
+                        // instant the lid opens or protection ends. Relaunching here
+                        // would revert `disablesleep` for the few seconds the old
+                        // process takes to exit and the new one takes to re-arm it —
+                        // and the runtime queue plus the helper's own heartbeat
+                        // deadman switch still protect the job in the meantime, so
+                        // sleeping (the alternative to deferring) is strictly worse
+                        // than staying wedged a little longer. (Review #2.)
+                        //
+                        // Logged once per deferral episode, not every 15s sweep
+                        // (review #2, Low) — a deferral can legitimately last for
+                        // hours (the whole time the lid stays shut), and the
+                        // activity log is a bounded 200-entry ring; one repeated
+                        // line would be the only thing left in it by morning.
+                        if !hasLoggedMainThreadDeferThisEpisode {
+                            hasLoggedMainThreadDeferThisEpisode = true
+                            log.append(LogEntry(
+                                kind: .note,
+                                detail: "main-thread relaunch deferred: lid-closed protection is active"))
+                        }
+                    } else {
+                        isMainStallFired = true
+                        hasLoggedMainThreadDeferThisEpisode = false
+                        fireConfirmedMainThreadStall()
+                    }
+                }
+            } else if !mainStalled {
+                isMainStallReported = false
+                isMainStallFired = false
+                hasLoggedMainThreadDeferThisEpisode = false
+            }
+        }
+
+        guard stalled != isStallReported else {
+            // Already reported; check the relaunch threshold separately so it can
+            // fire once even though the "just became stalled" log line already ran.
+            // Unlike the main-thread path above, a confirmed QUEUE stall relaunches
+            // regardless of the lid or closed-lid protection: the safety governor
+            // cannot run on a wedged queue at all, so sleeping (the worst case of a
+            // relaunch) is the safe failure, not the one to avoid. (Review #2.)
+            if stalled, stallConfirmCount == 3 {
+                fireConfirmedStall()
+                scheduleQueueStallEscalation()
+            }
+            return
+        }
         isStallReported = stalled
         if stalled {
             let since = lastTickAt.map { Int(Date().timeIntervalSince($0)) } ?? 0
@@ -378,8 +695,150 @@ public final class LidCodeRuntime: @unchecked Sendable {
                 kind: .note,
                 detail: "runtime stalled: no tick for \(since)s. The menu bar will stop updating"))
         } else {
+            stallConfirmCount = 0
             log.append(LogEntry(kind: .note, detail: "runtime recovered, ticking again"))
         }
+    }
+
+    /// Records a relaunch attempt against `relaunchLimiter` and either fires
+    /// `onConfirmedStall` or, if the N-per-hour cap has been reached, logs and alerts
+    /// once instead of relaunching (review #7).
+    private func fireConfirmedStall() {
+        guard tryConsumeRelaunchSlotForThisEpisode() else { return }
+        onConfirmedStall?()
+    }
+
+    /// Same cap as `fireConfirmedStall`, for the main-thread-independent relaunch
+    /// path (`onConfirmedMainThreadStall`) — and the SAME per-episode slot
+    /// (review #2, Medium #6): a genuine double stall (queue and main thread
+    /// both wedged) can reach both `fireConfirmedStall` (whose `@MainActor`
+    /// hop silently cannot run) and, 15s later via
+    /// `performQueueStallEscalationCheck`, this function, for what is really
+    /// one relaunch episode. Only the first of the two to actually run
+    /// consumes `relaunchLimiter`'s slot; the second reuses that same
+    /// decision rather than asking the limiter again.
+    private func fireConfirmedMainThreadStall() {
+        guard tryConsumeRelaunchSlotForThisEpisode() else { return }
+        onConfirmedMainThreadStall?()
+    }
+
+    /// Records one relaunch-cap slot for the current stall episode — but only
+    /// the FIRST time it is called within that episode (`checkForStall`
+    /// resets `hasConsumedRelaunchSlotThisEpisode` once both the queue and
+    /// the main thread are confirmed healthy again). Returns whether the
+    /// caller may proceed to actually fire its relaunch callback.
+    private func tryConsumeRelaunchSlotForThisEpisode() -> Bool {
+        guard !hasConsumedRelaunchSlotThisEpisode else {
+            // Already decided for this episode — whatever that decision was
+            // (granted or capped) applies again rather than asking the
+            // limiter a second time for one episode.
+            return !isRelaunchCappedReported
+        }
+        hasConsumedRelaunchSlotThisEpisode = true
+        guard relaunchLimiter.tryRecordRelaunch() else {
+            reportRelaunchCappedOnce()
+            return false
+        }
+        isRelaunchCappedReported = false
+        return true
+    }
+
+    private func reportRelaunchCappedOnce() {
+        guard !isRelaunchCappedReported else { return }
+        isRelaunchCappedReported = true
+        log.append(LogEntry(
+            kind: .note,
+            detail: "automatic relaunch capped at \(RelaunchLimiter.maxPerHour)/hour — not relaunching"))
+        onAlert?("LidCode has stalled repeatedly. Automatic relaunch is temporarily capped — consider quitting and reopening it by hand.")
+    }
+
+    /// Updates the main-thread heartbeat. Must only ever be invoked by the closure
+    /// handed to `mainScheduler` — i.e. it runs ON the thread being measured.
+    private func recordMainBeat() {
+        mainBeatLock.lock()
+        lastMainBeatAt = Date()
+        lastMainBeatUptime = ProcessInfo.processInfo.systemUptime
+        mainBeatLock.unlock()
+    }
+
+    /// The main thread has not answered a heartbeat ping in `stallAfterSecond`,
+    /// measured in `ProcessInfo.systemUptime` terms (does not advance during sleep —
+    /// see `lastMainBeatUptime`). `nil` (no beat ever recorded yet — true for the
+    /// first sweep or two after launch) reads as "not stalled".
+    private var isMainThreadStalled: Bool {
+        mainBeatLock.lock()
+        let at = lastMainBeatUptime
+        mainBeatLock.unlock()
+        guard let at else { return false }
+        return ProcessInfo.processInfo.systemUptime - at > Self.stallAfterSecond
+    }
+
+    /// Tells the main-thread watchdog to treat the main thread as healthy for up to
+    /// `second` (capped at 600s = 10 minutes) regardless of whether it actually
+    /// answers its heartbeat. For code that knowingly blocks the main thread on
+    /// purpose — today, only `HelperInstaller.install()`'s synchronous admin-prompt
+    /// `NSAppleScript` call, which can legitimately sit for 90-100+s with a password
+    /// prompt up. Call `resumeMainThreadWatchdog()` as soon as the blocking call
+    /// returns. (Review #2.)
+    public func pauseMainThreadWatchdog(forSecond second: TimeInterval = 600) {
+        mainBeatLock.lock()
+        mainThreadWatchdogPausedUntilUptime = ProcessInfo.processInfo.systemUptime + min(second, 600)
+        mainBeatLock.unlock()
+    }
+
+    /// Ends an earlier `pauseMainThreadWatchdog` call. Safe to call even if no pause
+    /// is active.
+    public func resumeMainThreadWatchdog() {
+        mainBeatLock.lock()
+        mainThreadWatchdogPausedUntilUptime = nil
+        mainBeatLock.unlock()
+    }
+
+    private var isMainThreadWatchdogPaused: Bool {
+        mainBeatLock.lock()
+        let until = mainThreadWatchdogPausedUntilUptime
+        mainBeatLock.unlock()
+        guard let until else { return false }
+        return ProcessInfo.processInfo.systemUptime < until
+    }
+
+    /// Whether closed-lid protection is actively applied right now — read from the
+    /// lock-guarded cache (never the queue-confined ivars directly, since this runs
+    /// on `watchdogQueue`). Used only to decide whether a main-thread-stall relaunch
+    /// should be deferred (review #2); the queue-stall relaunch path deliberately
+    /// does not consult this.
+    private var isClosedLidProtectionActive: Bool {
+        cacheLock.lock()
+        let snapshot = cachedSnapshot
+        cacheLock.unlock()
+        return snapshot.isClamshellActive && snapshot.physicalLid.state == .closed
+    }
+
+    /// Safety net for the queue-stall relaunch path: `onConfirmedStall` hops through
+    /// AppKit code on the main actor, which assumes the main thread can still run
+    /// queued work. If the main thread is ALSO wedged — the two stalls can share a
+    /// root cause — that hop never runs and the app would otherwise never recover.
+    /// Scheduled once per queue-stall episode; checks back in 15s, and if the tick is
+    /// *still* stalled at that point (meaning the graceful restart demonstrably did
+    /// not take effect), forces the no-main-thread-needed relaunch path instead.
+    private func scheduleQueueStallEscalation() {
+        guard !queueStallEscalationScheduled else { return }
+        queueStallEscalationScheduled = true
+        watchdogQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            self?.performQueueStallEscalationCheck()
+        }
+    }
+
+    /// The actual check `scheduleQueueStallEscalation` defers by 15s, pulled out into
+    /// its own method so a test can invoke it directly instead of waiting out the real
+    /// 15s delay. This is still the queue-stall path — it relaunches regardless of
+    /// the lid, the same as `fireConfirmedStall` above.
+    private func performQueueStallEscalationCheck() {
+        guard isStalledByUptime else { return }
+        log.append(LogEntry(
+            kind: .note,
+            detail: "queue-stall relaunch did not take effect in time, forcing a main-thread-independent relaunch"))
+        fireConfirmedMainThreadStall()
     }
 
     /// When the last tick finished. nil before the first one.
@@ -389,16 +848,30 @@ public final class LidCodeRuntime: @unchecked Sendable {
         return cachedTickAt
     }
 
-    /// The runtime queue has not completed a tick in `stallAfterSecond`.
-    ///
-    /// Computed on read, from a timestamp, precisely so it can be true while the queue
-    /// that would otherwise have to set it is the thing that is stuck.
+    /// The runtime queue has not completed a tick in `stallAfterSecond`, measured by
+    /// wall clock. This is the public, display-facing flag (`snapshot.isStalled`);
+    /// the watchdog's own relaunch decision uses `isStalledByUptime` instead — see
+    /// its doc comment for why the two deliberately differ.
     public var isStalled: Bool {
         cacheLock.lock()
         let at = cachedTickAt
         cacheLock.unlock()
         guard let at else { return false }
         return Date().timeIntervalSince(at) > Self.stallAfterSecond
+    }
+
+    /// The runtime queue has not completed a tick in `stallAfterSecond`, measured in
+    /// `ProcessInfo.systemUptime` terms. `systemUptime` does not advance during
+    /// sleep, so a sleep that spans several watchdog sweeps cannot make three
+    /// separate short DarkWakes look like one continuous 90s stall the way a
+    /// `Date`-based age would (review #7). This is what `checkForStall` actually
+    /// gates relaunch decisions on.
+    private var isStalledByUptime: Bool {
+        cacheLock.lock()
+        let at = cachedTickUptime
+        cacheLock.unlock()
+        guard let at else { return false }
+        return ProcessInfo.processInfo.systemUptime - at > Self.stallAfterSecond
     }
 
     // MARK: - Commands
@@ -435,15 +908,25 @@ public final class LidCodeRuntime: @unchecked Sendable {
     ///
     /// - Parameter completion: delivered on the main queue, always, on both paths — so
     ///   a caller can drive UI state from it without a hop of its own.
+    /// - Parameter keepUntilTimer: opts this arm out of auto-off-when-done entirely,
+    ///   regardless of the `isLidOffWhenDoneOn` setting. The menu-bar toggle always
+    ///   passes `false` (auto-off applies by default for a UI-driven arm); the CLI's
+    ///   `lidcode lid on` defaults this to `true` to preserve its documented
+    ///   fixed-duration contract, with `--auto-off-when-done on` to opt in; MCP's
+    ///   `lidcode_lid` defaults to `false` (auto-off applies), with `keep_until_timer:
+    ///   true` to opt out. See Amendment 2 in the plan.
     public func setClamshell(
         _ isOn: Bool,
         second: Int?,
         mode: HoldMode,
+        keepUntilTimer: Bool = false,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            let result = Result { try self.applyClamshellLocked(isOn, second: second, mode: mode) }
+            let result = Result {
+                try self.applyClamshellLocked(isOn, second: second, mode: mode, keepUntilTimer: keepUntilTimer)
+            }
             guard let completion else { return }
             DispatchQueue.main.async { completion(result) }
         }
@@ -456,21 +939,27 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// that can afford that — `lidcode lid on` has to be able to print the failure, and
     /// a command that returns "ok" before the helper has agreed is a lie a script will
     /// act on.
-    public func setClamshellBlocking(_ isOn: Bool, second: Int?, mode: HoldMode) throws {
-        try queue.sync { try applyClamshellLocked(isOn, second: second, mode: mode) }
+    public func setClamshellBlocking(_ isOn: Bool, second: Int?, mode: HoldMode, keepUntilTimer: Bool = false) throws {
+        try queue.sync { try applyClamshellLocked(isOn, second: second, mode: mode, keepUntilTimer: keepUntilTimer) }
     }
 
-    private func applyClamshellLocked(_ isOn: Bool, second: Int?, mode: HoldMode) throws {
+    private func applyClamshellLocked(_ isOn: Bool, second: Int?, mode: HoldMode, keepUntilTimer: Bool = false) throws {
         guard isOn else {
             isClamshellArmed = false
+            isClamshellKeepUntilTimer = false
+            hasSeenWorkSinceArm = false
             persistLocked()
             setClamshellLocked(false)
             return
         }
         guard helper.isAvailable else { throw LidCodeError.helperMissing }
         try helper.connect()
-        // User explicitly enabling clamshell mode clears any post-timer cooldown.
+        // User explicitly enabling clamshell mode clears any post-timer cooldown and
+        // starts a fresh auto-off-when-done episode: the grace clock must never carry
+        // state from a previous arm into this one.
         cooldownUntil = nil
+        hasSeenWorkSinceArm = false
+        isClamshellKeepUntilTimer = keepUntilTimer
         // L1: Start the hold BEFORE setting isClamshellArmed. beginHoldLocked checks
         // `if isClamshellArmed { setClamshellLocked(true) }` — with armed still false
         // here that internal branch is a no-op, so the only setClamshellLockedThrowing
@@ -737,7 +1226,11 @@ public final class LidCodeRuntime: @unchecked Sendable {
             // needed — the agent IS the session here.
             let inCooldown = cooldownUntil.map { Date() < $0 } ?? false
             // The new claim is already in the registry at this point.
-            let hasRealWork = agentSession.activeCount > 0 || registry.active.contains { $0.source != .process }
+            // `agentSession.activeCount` is excluded once session data has gone
+            // untrustworthy stale (review #3) — a non-process lease (the claim
+            // just recorded above, or another live one) still counts regardless.
+            let hasRealWork = (!isSessionDataTooStaleToTrust && agentSession.activeCount > 0)
+                || registry.active.contains { $0.source != .process }
             if !isHeld && safetyLock == nil && !inCooldown && hasRealWork {
                 beginHoldLocked(second: nil, mode: .smart, isUserInitiated: false)
             }
@@ -782,6 +1275,14 @@ public final class LidCodeRuntime: @unchecked Sendable {
     }
 
     public func recentLog(limit: Int) -> [LogEntry] { log.recent(limit: limit) }
+
+    /// No longer a `queue.sync` (review #9): `AlertMonitor.recent(limit:)` has
+    /// its own internal lock around the ring buffer now, specifically so this
+    /// call cannot block behind a stalled runtime queue — `lidcode_alerts`/
+    /// `lidcode alerts` is exactly the command someone reaches for while
+    /// suspecting the app is stuck, and the old `queue.sync` meant it hung
+    /// right along with everything else in that scenario.
+    public func recentAlert(limit: Int) -> [AlertEvent] { alertMonitor.recent(limit: limit) }
 
     /// A lock read of the mirror, refreshed by `publish()`. Never touches the runtime
     /// queue — see the class comment.
@@ -1012,6 +1513,20 @@ public final class LidCodeRuntime: @unchecked Sendable {
     }
 
     private func stopLocked(reason: StopReason) {
+        // `lidEnded` is fired HERE, directly, rather than inferred by `AlertMonitor`
+        // from `expiresAt` reaching zero — this is the one place that genuinely
+        // *knows* a timer expiry ended closed-lid protection (as opposed to a plain
+        // timed hold that never had lid-closed protection armed in the first place).
+        if reason == .timerExpired, isClamshellActive, setting.isLidEndingAlertOn {
+            log.append(LogEntry(kind: .note, detail: "alert: lid-closed protection has ended"))
+            let message = "Lid-closed protection has ended"
+            onAlert?(message)
+            // Review #2, Low: without this, `lidcode alerts`/`lidcode_alerts`
+            // never listed this event even though a real notification had
+            // already fired for it — `.lidEnded` was declared on
+            // `AlertEvent.Kind` but nothing ever constructed one.
+            alertMonitor.record(AlertEvent(kind: .lidEnded, message: message))
+        }
         // Only a hand-made stop pauses. A timer running out or work finishing is the
         // system doing its job, and the next real workload should hold normally.
         if reason == .userStopped { isUserPaused = true }
@@ -1023,6 +1538,8 @@ public final class LidCodeRuntime: @unchecked Sendable {
         switch reason {
         case .userStopped, .timerExpired, .batteryFloor, .thermalCritical, .appQuit, .heartbeatLost:
             isClamshellArmed = false
+            hasSeenWorkSinceArm = false
+            isClamshellKeepUntilTimer = false
             // Persisted here rather than relying on the `persistLocked()` further down:
             // that one sits past the `guard isHeld` below, so a stop that arrives with
             // nothing held would clear the intent in memory and leave `true` on disk —
@@ -1181,6 +1698,11 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// Both actions run asynchronously on the runtime queue so the caller (the app
     /// delegate wake handler, running on the main actor) returns immediately.
     public func recoverAfterWake() {
+        // Belt-and-suspenders alongside the systemUptime-based stall math (review
+        // #7): resets the watchdog's confirm-counters on the watchdog's own queue so
+        // a wake cannot inherit confirm-count progress accumulated across a sleep
+        // that happened to straddle a few 15s sweeps in separate short DarkWakes.
+        resetWatchdogAfterWake()
         queue.async { [weak self] in
             guard let self else { return }
 
@@ -1235,13 +1757,151 @@ public final class LidCodeRuntime: @unchecked Sendable {
             //
             // NEW (W1): process presence alone does NOT satisfy the keep-awake predicate.
             // A session with .running status is required (agentSession.activeCount > 0).
-            let hasActiveSession = agentSession.activeCount > 0
+            // Excluded once session data has gone untrustworthy stale (review #3).
+            let hasActiveSession = !isSessionDataTooStaleToTrust && agentSession.activeCount > 0
             if !isHeld && isAutoWatchOn && safetyLock == nil && !isUserPaused
                 && !inCooldown && hasActiveSession {
                 beginHoldLocked(second: nil, mode: .smart, isUserInitiated: false)
             }
         }
         publish()
+    }
+
+    /// Reads the current session snapshot with a short, bounded wait — at most
+    /// `sessionReadTimeoutSecond` (review #3: "wait 1-2s not 20s"), never a whole
+    /// tick's worth of blocking. `queue` is never the thread that waits past the
+    /// deadline: the semaphore wait runs on `queue`, bounded, while the real read
+    /// runs on `fileReaderQueue`.
+    ///
+    /// Two things the previous version got wrong, both fixed here:
+    ///
+    /// 1. **No actual in-flight guard.** The doc comment claimed "the orphaned
+    ///    read keeps running... and the next tick starts its own fresh read",
+    ///    but nothing stopped that next tick from doing exactly that — on top of
+    ///    the still-running previous one. A sustained wedge (locked
+    ///    `warp.sqlite`, a hung `FileHandle`) piled up roughly one new blocked
+    ///    `fileReaderQueue` thread every tick, which starves `ShellCommand`'s
+    ///    64-thread cap within about 20 minutes (`kern.wq_max_constrained_threads`).
+    ///    `isSessionReadInFlight` now makes "one read in flight" true rather than
+    ///    merely documented: a tick that finds one already running does not
+    ///    start a second — it just reports the last known value as stale.
+    /// 2. **A late result was silently discarded.** `pendingSessionResult`
+    ///    catches a read that finishes after its own tick already gave up
+    ///    waiting, so the NEXT tick can use it immediately instead of waiting out
+    ///    another full bounded read.
+    private func readSessionBounded(isWarpEnabled: Bool) -> (snapshot: AgentSessionSnapshot, isStale: Bool) {
+        // A late result from a read this method started on an earlier tick.
+        if let pending = pendingSessionResult {
+            pendingSessionResult = nil
+            markSessionReadLanded()
+            return (pending, false)
+        }
+
+        guard !isSessionReadInFlight else {
+            markSessionReadStillPending()
+            return (agentSession, true)
+        }
+
+        isSessionReadInFlight = true
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SessionBox()
+        fileReaderQueue.async { [weak self, sessionReader] in
+            let result = sessionReader.readAgentSession(asOf: Date(), isWarpEnabled: isWarpEnabled)
+            box.value = result
+            semaphore.signal()
+            // Hand the result back to `queue` regardless of whether the wait
+            // below already gave up — this is what makes a late result visible
+            // to the NEXT tick instead of silently discarded. Guarded on
+            // `isSessionReadInFlight` still being true: if the wait below
+            // already succeeded synchronously and consumed this exact result
+            // (clearing the flag itself), this closure must be a no-op rather
+            // than re-delivering a duplicate into `pendingSessionResult` for a
+            // future tick to redundantly pick up on top of the one it already
+            // used.
+            self?.queue.async { [weak self] in
+                guard let self, self.isSessionReadInFlight else { return }
+                self.isSessionReadInFlight = false
+                self.pendingSessionResult = result
+            }
+        }
+        guard semaphore.wait(timeout: .now() + Self.sessionReadTimeoutSecond) == .success,
+              let fresh = box.value else {
+            markSessionReadStillPending()
+            return (agentSession, true)
+        }
+        // Landed inside the wait — consume it now rather than leaving it for the
+        // already-scheduled `queue.async` above to redundantly re-deliver.
+        isSessionReadInFlight = false
+        pendingSessionResult = nil
+        markSessionReadLanded()
+        return (fresh, false)
+    }
+
+    private func markSessionReadLanded() {
+        isSessionReadStale = false
+        sessionDataStaleSince = nil
+    }
+
+    private func markSessionReadStillPending() {
+        if !isSessionReadStale {
+            isSessionReadStale = true
+            log.append(LogEntry(kind: .note, detail: "session read exceeded \(Int(Self.sessionReadTimeoutSecond))s, showing last known state"))
+        }
+        if sessionDataStaleSince == nil { sessionDataStaleSince = Date() }
+    }
+
+    /// Whether `agentSession`'s `.running`/`.blocked` sessions should currently
+    /// count toward keep-awake and auto-off-when-done at all (review #3). Once a
+    /// session read has failed to land fresh for more than
+    /// `sessionStaleKeepAwakeThresholdSecond`, the snapshot being shown is not
+    /// merely "a few seconds behind" — it could be minutes old, and a frozen
+    /// `.running` session from before the wedge could otherwise hold the Mac
+    /// awake on nothing but stale data. The sessions themselves are NOT cleared;
+    /// the UI/MCP still show them (flagged via `isSessionReadStale`), only their
+    /// contribution to the hold predicate is suspended until a fresh read lands.
+    private var isSessionDataTooStaleToTrust: Bool {
+        guard let staleSince = sessionDataStaleSince else { return false }
+        return Date().timeIntervalSince(staleSince) > Self.sessionStaleKeepAwakeThresholdSecond
+    }
+
+    /// Same bounded-wait, in-flight-guard, and late-result-handoff shape as
+    /// `readSessionBounded`, for `~/.lidcode/usage.json`. A cold read is an
+    /// unbounded `Data(contentsOf:)`; the common case is a cache hit inside
+    /// `ClaudeUsageReader` and returns almost instantly. On timeout (or while a
+    /// previous read is still in flight), `usage` (which may itself be `nil` on
+    /// a fresh install) is carried forward unchanged — that is an honest
+    /// "unavailable", distinct from "stale", so no extra flag is needed here:
+    /// `ClaudeUsage.isStale` is already computed from `fetchedAt` age, which
+    /// keeps working on a timed-out read because the old value's own timestamp
+    /// ages normally.
+    private func readUsageBounded() -> ClaudeUsage? {
+        if let pending = pendingUsageResult {
+            pendingUsageResult = nil
+            return pending
+        }
+        guard !isUsageReadInFlight else { return usage }
+
+        isUsageReadInFlight = true
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = UsageBox()
+        fileReaderQueue.async { [weak self, readUsage] in
+            let result = readUsage()
+            box.value = result
+            semaphore.signal()
+            // See `readSessionBounded`'s matching closure for why this is
+            // guarded on `isUsageReadInFlight` still being true.
+            self?.queue.async { [weak self] in
+                guard let self, self.isUsageReadInFlight else { return }
+                self.isUsageReadInFlight = false
+                self.pendingUsageResult = result
+            }
+        }
+        guard semaphore.wait(timeout: .now() + Self.sessionReadTimeoutSecond) == .success else {
+            return usage
+        }
+        isUsageReadInFlight = false
+        pendingUsageResult = nil
+        return box.value
     }
 
     private func tick() {
@@ -1259,8 +1919,11 @@ public final class LidCodeRuntime: @unchecked Sendable {
         // Both readers are internally cached against file mtime, so this is a `stat`
         // and a dictionary filter on the overwhelming majority of ticks. It still has
         // to happen here rather than in the view: they touch the filesystem, and the
-        // main thread is not allowed to.
-        let newAgentSession = agentSessionForTest ?? sessionReader.readAgentSession(isWarpEnabled: setting.isWarpIntegrationOn)
+        // main thread is not allowed to. A read that genuinely wedges (locked
+        // warp.sqlite, a network-mounted `~/.claude/projects`, a stuck `FileHandle`)
+        // is bounded below rather than allowed to stall `queue` — see
+        // `readSessionBounded`.
+        let newAgentSession = agentSessionForTest ?? readSessionBounded(isWarpEnabled: setting.isWarpIntegrationOn).snapshot
         let newActiveCount = newAgentSession.activeCount
 
         // BUG 1 FIX: Cooldown clearing rule. After a .timerExpired stop, the cooldown
@@ -1277,7 +1940,7 @@ public final class LidCodeRuntime: @unchecked Sendable {
         previousActiveCount = newActiveCount
         agentSession = newAgentSession
 
-        usage = ClaudeUsageReader.read()
+        usage = readUsageBounded()
         memoryReading = MemoryReader.read()
 
         // The sustained-heat clock. Started on the first tick at or above the ceiling
@@ -1334,7 +1997,10 @@ public final class LidCodeRuntime: @unchecked Sendable {
         //   (d) the safety guards are OK.
         //
         // Process-presence leases (source == .process) alone do NOT satisfy condition (b).
-        let hasActiveSession = agentSession.activeCount > 0
+        // Excluded once session data has gone untrustworthy stale (review #3): a
+        // frozen `.running` snapshot from before a read wedge must not hold the
+        // Mac awake on nothing but stale data.
+        let hasActiveSession = !isSessionDataTooStaleToTrust && agentSession.activeCount > 0
         let hasNonProcessLease = registry.active.contains { $0.source != .process }
         let hasRealWork = hasActiveSession || hasNonProcessLease
         let inCooldown = cooldownUntil.map { Date() < $0 } ?? false
@@ -1372,6 +2038,33 @@ public final class LidCodeRuntime: @unchecked Sendable {
             return
         }
 
+        // Session-complete/errored/waiting, usage-threshold, and lid-ending-soon
+        // alerts — evaluated once per tick, after the timer-expiry branch above has
+        // already returned for an expired deadline, so `expiresAt` here is either
+        // still in the future or `nil` (cleared by `stopLocked`). `lidEnded` is NOT
+        // inferred from `expiresAt` reaching zero — the only place that genuinely
+        // *knows* the timer expired is `stopLocked(reason: .timerExpired)`, which
+        // fires it directly; see the comment there.
+        let alertSetting = AlertMonitor.Setting(
+            leadMinutesBeforeLidEnds: setting.lidEndingLeadMinute,
+            usageWarnPercent: Double(setting.usageWarnPercent),
+            usageCriticalPercent: Double(setting.usageCriticalPercent))
+        let firedAlerts = alertMonitor.evaluate(
+            sessions: agentSession, usage: usage, expiresAt: expiresAt,
+            isLidProtectionActive: isClamshellArmed && isClamshellActive,
+            setting: alertSetting)
+        for alertEvent in firedAlerts {
+            let isAllowed: Bool
+            switch alertEvent.kind {
+            case .sessionCompleted, .sessionWaiting, .sessionErrored: isAllowed = setting.isSessionAlertsOn
+            case .usageWarning, .usageCritical: isAllowed = setting.isUsageAlertsOn
+            case .lidEndingSoon, .lidEnded: isAllowed = setting.isLidEndingAlertOn
+            }
+            guard isAllowed else { continue }
+            log.append(LogEntry(kind: .note, detail: "alert: \(alertEvent.message)"))
+            onAlert?(alertEvent.message)
+        }
+
         // Reconcile disablesleep against the authoritative invariant.
         // The on-direction is rate-limited: a dead helper causes setClamshellLocked to
         // throw, which previously called onAlert on every tick — thousands of
@@ -1403,6 +2096,74 @@ public final class LidCodeRuntime: @unchecked Sendable {
         // Auto-arm: if we are not holding but the predicate is true, start a hold.
         if !isHeld && shouldHold && isAutoWatchOn && !isUserPaused && safetyOk && !inCooldown {
             beginHoldLocked(second: nil, mode: .smart, isUserInitiated: false)
+        }
+
+        // Auto-off-when-done: only ever engages when the user explicitly armed
+        // closed-lid mode (never touches a plain hold, and never auto-*arms*
+        // anything — only auto-*disarms*). Independent of `HoldMode.smart`'s own
+        // idle-release (`idleReleaseSecond`, which releases the hold/assertion, a
+        // different mechanism this does not duplicate or race): the two can fire in
+        // either order without conflict, since `setClamshellLocked(false)` here only
+        // ever changes `isClamshellArmed`/`isClamshellActive`, never `isHeld`.
+        //
+        // Contract (Amendment 2, review #1 — Critical): auto-off fires only when ALL
+        // hold:
+        //   - the setting is on, lid mode is armed and active, and this arm did not
+        //     opt out with "keep until timer";
+        //   - work has been seen since THIS arm (`hasSeenWorkSinceArm`) — a fresh arm
+        //     with no work yet must never start the grace clock, or arming lid mode
+        //     and starting a session two minutes later would already be eligible to
+        //     disarm during those first two minutes;
+        //   - there is no work right now, continuously, for `autoOffGraceSecond`.
+        // "Work" is a `.running` session, a `.blocked` session (waiting on the user is
+        // not "done"), or any non-process lease (hook leases, `lidcode -- <cmd>`,
+        // explicit claims) — any one of them resets the grace clock.
+        // Same staleness exclusion as `hasActiveSession` above (review #3).
+        let hasBlockedSession = !isSessionDataTooStaleToTrust && agentSession.blockedCount > 0
+        let hasWorkForAutoOff = hasActiveSession || hasBlockedSession || hasNonProcessLease
+        if isClamshellArmed, isClamshellActive, setting.isLidOffWhenDoneOn, !isClamshellKeepUntilTimer {
+            // Review #2, Medium #4: stale session data must never be read as
+            // "the job is done". The exclusion above (`hasActiveSession`/
+            // `hasBlockedSession` reading `false` while untrustworthy) exists
+            // to stop a FROZEN `.running` snapshot from holding the Mac awake
+            // forever on old data — but applied naively here it does the
+            // opposite of what auto-off needs: a reader wedged on a locked
+            // `warp.sqlite` mid-job would make `hasWorkForAutoOff` read
+            // `false`, start the grace clock, and disarm closed-lid protection
+            // 90s later while the job is still actually running. Freezing the
+            // clock (never starting or advancing it, never disarming) while
+            // the data cannot be trusted is the only safe reading of "I don't
+            // know" — resuming normally once a fresh read lands.
+            if isSessionDataTooStaleToTrust {
+                allSessionsFinishedSince = nil
+            } else if hasWorkForAutoOff {
+                hasSeenWorkSinceArm = true
+                allSessionsFinishedSince = nil
+            } else if hasSeenWorkSinceArm {
+                if allSessionsFinishedSince == nil { allSessionsFinishedSince = Date() }
+                if Date().timeIntervalSince(allSessionsFinishedSince!) >= Self.autoOffGraceSecond {
+                    log.append(LogEntry(kind: .note, detail: "auto-off: all sessions finished, turning closed-lid protection off"))
+                    if setting.isLidEndingAlertOn {
+                        let message = "All sessions finished — lid-closed protection turned off"
+                        onAlert?(message)
+                        // Review #2, Low: same ring-visibility fix as the
+                        // timer-expiry `lidEnded` above — auto-off disarming
+                        // protection is also "protection has ended", just via
+                        // a different trigger.
+                        alertMonitor.record(AlertEvent(kind: .lidEnded, message: message))
+                    }
+                    isClamshellArmed = false
+                    hasSeenWorkSinceArm = false
+                    persistLocked()
+                    setClamshellLocked(false)
+                    allSessionsFinishedSince = nil
+                }
+            } else {
+                // No work has been seen since this arm yet — do not start the clock.
+                allSessionsFinishedSince = nil
+            }
+        } else {
+            allSessionsFinishedSince = nil
         }
 
         // Safety runs whenever the lid is held shut, even with no hold of our own —
@@ -1540,6 +2301,51 @@ public final class LidCodeRuntime: @unchecked Sendable {
     /// Deliver a process scan as the watcher would, without a real `ps`.
     func applyScanForTest(_ label: [String]) { queue.sync { applyScan(label) } }
 
+    /// Force the clamshell-armed/active ivars directly, bypassing the real helper
+    /// round trip (`setClamshellBlocking`/`applyClamshellLocked`), which needs a root
+    /// helper that is not installed in a test environment. The auto-off-when-done
+    /// block in `tick()` only ever reads these two flags; it has no way to tell a
+    /// state reached this way from one reached through a real `lidcode lid on`.
+    func setClamshellStateForTest(isArmed: Bool, isActive: Bool, keepUntilTimer: Bool = false) {
+        queue.sync {
+            isClamshellArmed = isArmed
+            isClamshellActive = isActive
+            isClamshellKeepUntilTimer = keepUntilTimer
+            hasSeenWorkSinceArm = false
+        }
+    }
+
+    /// Reads `isClamshellKeepUntilTimer`/`isClamshellArmed`/`isHeld` directly
+    /// off `queue`, bypassing the lock-guarded `cachedSnapshot` mirror
+    /// entirely — used to verify `start()`'s restore-after-restart path
+    /// (Amendment 3, review #2, Medium #3) deterministically. The mirror is
+    /// only refreshed by `publish()`, which the restore block itself does not
+    /// call (by design — the first real tick does it); waiting on the real
+    /// repeating timer to fire at least once before reading `snapshot` would
+    /// make this test's timing non-deterministic for no reason, when the
+    /// thing actually being verified is "did `start()`'s restore block set
+    /// the right ivars", not "did a tick happen to run since".
+    var isClamshellKeepUntilTimerForTest: Bool { queue.sync { isClamshellKeepUntilTimer } }
+    var isClamshellArmedForTest: Bool { queue.sync { isClamshellArmed } }
+    var isHeldForTest: Bool { queue.sync { isHeld } }
+
+    /// Overrides the cached physical-lid reading directly, bypassing the real
+    /// `ioreg`-backed `ClamshellStateReader` singleton — used to test lid-closed
+    /// dependent logic (e.g. the main-thread-stall relaunch defer) deterministically
+    /// in CI, where the real hardware reading depends on the test machine's actual
+    /// lid position. Call `tickForTest()` afterward so the override reaches the
+    /// published, lock-guarded snapshot the watchdog reads.
+    func setPhysicalLidForTest(_ state: PhysicalLidState) {
+        queue.sync {
+            lastLid = ClamshellReading(state: state, readAt: Date(), isStale: false)
+            // Publish immediately rather than waiting for the next real `tick()` —
+            // calling `tickForTest()` afterward would overwrite this override with a
+            // fresh real `ClamshellStateReader` read before the fake value ever
+            // reached the published snapshot.
+            publish()
+        }
+    }
+
     /// Inject a synthetic agent session snapshot for testing.
     /// Allows tests to simulate an active session without a real warp.log.
     func setAgentSessionForTest(_ session: AgentSessionSnapshot) {
@@ -1573,13 +2379,56 @@ public final class LidCodeRuntime: @unchecked Sendable {
         }
     }
 
+    /// Move the auto-off-when-done grace clock back, the same way
+    /// `backdateHotSinceForTest` does for the sustained-heat accumulator, so the
+    /// ninety-second grace window can be tested in milliseconds rather than waited
+    /// out for real.
+    func backdateAutoOffSinceForTest(bySecond: TimeInterval) {
+        queue.sync {
+            guard let allSessionsFinishedSince else { return }
+            self.allSessionsFinishedSince = allSessionsFinishedSince.addingTimeInterval(-bySecond)
+        }
+    }
+
+    /// Move the "session data has been stale since" clock back, so
+    /// `sessionStaleKeepAwakeThresholdSecond` can be tested in milliseconds
+    /// rather than waited out for real. No-op if the data is not currently
+    /// marked stale at all.
+    func backdateSessionStaleSinceForTest(bySecond: TimeInterval) {
+        queue.sync {
+            guard let sessionDataStaleSince else { return }
+            self.sessionDataStaleSince = sessionDataStaleSince.addingTimeInterval(-bySecond)
+        }
+    }
+
     /// Age the watchdog stamp, so the stall path can be exercised without waiting a
     /// minute for it.
     func backdateTickForTest(bySecond: TimeInterval) {
         cacheLock.lock()
         cachedTickAt = cachedTickAt?.addingTimeInterval(-bySecond)
+        cachedTickUptime = cachedTickUptime.map { $0 - bySecond }
         cacheLock.unlock()
     }
+
+    /// Drive one watchdog sweep synchronously, instead of waiting on the real 15s
+    /// repeating timer — mirrors `tickForTest()`.
+    func checkForStallForTest() { watchdogQueue.sync { checkForStall() } }
+
+    /// Age (or, if no beat has ever landed, prime-then-age) the main-thread heartbeat
+    /// stamp, so the main-thread-stall path can be exercised without a real wedged run
+    /// loop or a real 90s wait. Pairs with a `mainScheduler` injected as a no-op in the
+    /// test (so the real heartbeat ping this file posts every sweep never overwrites
+    /// the backdated value).
+    func backdateMainBeatForTest(bySecond: TimeInterval) {
+        mainBeatLock.lock()
+        lastMainBeatAt = (lastMainBeatAt ?? Date()).addingTimeInterval(-bySecond)
+        lastMainBeatUptime = (lastMainBeatUptime ?? ProcessInfo.processInfo.systemUptime) - bySecond
+        mainBeatLock.unlock()
+    }
+
+    /// Runs the 15s-later queue-stall escalation check immediately, instead of waiting
+    /// out the real delay `scheduleQueueStallEscalation` schedules.
+    func performQueueStallEscalationCheckForTest() { watchdogQueue.sync { performQueueStallEscalationCheck() } }
 
     /// Occupy the runtime queue for real, which is the only way to test the property
     /// that matters: that a blocked queue does not block a reader. Simulating it with a
@@ -1730,6 +2579,13 @@ public final class LidCodeRuntime: @unchecked Sendable {
     private func persistLocked() {
         guard isPersistenceOn else { return }
         setting.isClamshellArmed = isClamshellArmed
+        // Review #2, Medium #3: without this, an opted-out arm
+        // (`keepUntilTimer: true`) silently lost that opt-out across any
+        // relaunch — the watchdog's own automatic ones included — because
+        // `start()` restores `isClamshellArmed` from disk but had nothing to
+        // restore this from. `isClamshellKeepUntilTimer` is derived from the
+        // ivar here and nowhere else, same as `isClamshellArmed` just above.
+        setting.isClamshellKeepUntilTimer = isClamshellKeepUntilTimer
         try? setting.save()
     }
 
@@ -1775,7 +2631,8 @@ public final class LidCodeRuntime: @unchecked Sendable {
             foreignBlockerCount: cachedForeignBlockerCount,
             isGuardOverrideOn: isGuardOverrideOn,
             isClamshellArmed: isClamshellArmed,
-            memory: memoryReading
+            memory: memoryReading,
+            isSessionReadStale: isSessionReadStale
         )
     }
 
@@ -1803,6 +2660,7 @@ public final class LidCodeRuntime: @unchecked Sendable {
     private func markTick() {
         cacheLock.lock()
         cachedTickAt = Date()
+        cachedTickUptime = ProcessInfo.processInfo.systemUptime
         cacheLock.unlock()
     }
 }
@@ -1811,6 +2669,18 @@ public final class LidCodeRuntime: @unchecked Sendable {
 /// be mutated from an escaping closure under strict-concurrency checking.
 private final class ReportBox: @unchecked Sendable {
     var value: HealthReport?
+}
+
+/// Carries a session read across the semaphore in `readSessionBounded`, for the same
+/// reason `ReportBox` exists: an escaping closure cannot mutate a captured `var`
+/// under strict concurrency.
+private final class SessionBox: @unchecked Sendable {
+    var value: AgentSessionSnapshot?
+}
+
+/// Carries a usage read across the semaphore in `readUsageBounded`.
+private final class UsageBox: @unchecked Sendable {
+    var value: ClaudeUsage?
 }
 
 public enum LidCodeError: LocalizedError {

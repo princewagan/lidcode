@@ -56,6 +56,25 @@ final class SessionTimerTest: XCTestCase {
         XCTAssertEqual(runtime.snapshot.lastStopReason, .timerExpired)
     }
 
+    /// Review #2, Low: `.lidEnded` must actually land in the alert ring (not
+    /// just fire a live `onAlert` notification) so `lidcode alerts`/
+    /// `lidcode_alerts` can list it after the fact.
+    func testExpiredTimerWithClamshellActiveRecordsALidEndedAlert() {
+        let runtime = makeRuntime(Power())
+        defer { runtime.shutdown() }
+
+        runtime.setClamshellStateForTest(isArmed: true, isActive: true)
+        runtime.beginHold(second: 0, mode: .manual)
+        runtime.drainForTest()
+
+        runtime.tickForTest()
+        XCTAssertEqual(runtime.snapshot.lastStopReason, .timerExpired)
+
+        let alerts = runtime.recentAlert(limit: 5)
+        XCTAssertTrue(alerts.contains { $0.kind == .lidEnded },
+                      "a timer expiry while closed-lid protection is active must record a .lidEnded alert")
+    }
+
     /// The deadline is cleared by the stop, so the branch cannot re-fire.
     ///
     /// This is the bug that made an expired timer keep acting: `stopLocked` cleared

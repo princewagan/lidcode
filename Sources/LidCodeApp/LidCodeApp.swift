@@ -46,15 +46,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// log entries and kick two simultaneous immediate ticks.
     private var isWakeHandlerRunning = false
 
+    /// Whether launchd started THIS process (Amendment 2, review #5, #6) —
+    /// computed once at launch and reused by every relaunch decision
+    /// (`restartApp`, the main-thread-stall watchdog) rather than re-derived each
+    /// time, since the answer cannot change during the process's own lifetime.
+    private var isSupervised = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let index = CommandLine.arguments.firstIndex(of: "--render-preview"),
            CommandLine.arguments.indices.contains(index + 1) {
+            // A preview render is a short-lived CLI-style invocation (GATES.md's own
+            // manual verification step runs it with the real menu-bar app already
+            // running), so it must not be blocked by — or itself block — a running
+            // instance. `SingleInstanceGuard` is deliberately not consulted here.
             do { try DashboardPreview.render(to: URL(fileURLWithPath: CommandLine.arguments[index + 1])) }
             catch { fputs("Preview failed: \(error)\n", stderr); exit(1) }
             NSApplication.shared.terminate(nil)
             return
         }
+        // Startup crash-loop guard (Amendment 3, review #2, Low): `KeepAlive.
+        // SuccessfulExit: false` has no concept of "this keeps crashing before
+        // it ever becomes healthy" — left alone, launchd retries every
+        // `ThrottleInterval` (10s) forever. Scoped to the real installed
+        // bundle only, so a developer's `swift run` iteration cycle is never
+        // mistaken for a crash loop.
+        let startupLoopGuard = StartupLoopGuard()
+        if LaunchSupervision.isInstalledBundle(Bundle.main.bundleURL.path),
+           startupLoopGuard.recordLaunchAndCheckForCrashLoop() {
+            FileHandle.standardError.write(Data(
+                "LidCode: crash-loop detected at startup — stopping automatic restarts.\n".utf8))
+            // Exits 0 deliberately: `KeepAlive.SuccessfulExit: false` only
+            // retries after a non-zero exit/signal, so a clean exit here is
+            // what actually breaks the loop rather than feeding it.
+            exit(0)
+        }
+        // Marks this launch healthy after it has had a real chance to run
+        // without immediately crashing again — clears the history so a
+        // later, unrelated single crash does not inherit count from a run
+        // that was actually fine.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            startupLoopGuard.markHealthy()
+        }
+
+        isSupervised = LaunchSupervision.isStartedByLaunchd(
+            environment: ProcessInfo.processInfo.environment, label: AppRelaunchAgent.label)
+        // Reconciles which single copy launchd is allowed to own — SYNCHRONOUSLY,
+        // and BEFORE `SingleInstanceGuard` and `model.start()` (Amendment 3,
+        // review #2, Medium #5). This has to run first: it can decide this copy
+        // should hand off and exit, and `model.start()` is what binds the CLI
+        // socket, restores a persisted hold, and re-arms closed-lid mode (which
+        // flips `disablesleep` via the root helper) — none of that may happen in
+        // a copy about to exit. Blocking main here, for up to a few bounded
+        // `launchctl` calls (≤5s each), is the deliberate trade: it happens once,
+        // before any UI exists, and is strictly safer than racing a hand-off
+        // against a live socket/hold/lid-mode on the thread that is about to die.
+        guard AppRelaunchAgent.reconcile(isSupervised: isSupervised) else {
+            exit(0)
+        }
+        // Refuses a second concurrent menu-bar instance, using a kernel-arbitrated
+        // `flock(2)` rather than an `NSRunningApplication` enumeration two
+        // near-simultaneous launches could both pass (review #6). Always exits 0
+        // on losing the race, even when supervised (review #2, Medium #5) — the
+        // lock is by construction held by some other live copy, so `_exit(1)`
+        // here would retry every `ThrottleInterval` forever with nothing to
+        // recover from.
+        SingleInstanceGuard.enforceOrExit()
         let isFirstLaunch = !FileManager.default.fileExists(atPath: AIProfileStore.url.path)
+        // Both callbacks are wired BEFORE `model.start()` (review, Low): `start()`
+        // is what starts the watchdog's 15s sweep timer, and setting these after
+        // it left a real — if narrow — window where a confirmed stall in that
+        // first sweep would have called a `nil` callback and done nothing.
+        model.onNeedsRestart = { [weak self] in self?.restartApp() }
+        // The one recovery path that must not go through AppKit or `@MainActor` at
+        // all: a hung main run loop ("click the menu bar item and nothing opens")
+        // cannot run `restartApp()` above, because that IS main-thread code. This
+        // callback fires on the runtime's watchdog queue instead.
+        model.onMainThreadStall { [isSupervised] in
+            MainThreadWatchdogRelauncher.relaunchAndExit(reason: "main thread unresponsive", isSupervised: isSupervised)
+        }
         model.start()
         installStatusItem()
         installPanel()
@@ -80,13 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // The composite icon changes whenever the snapshot or setting changes.
         // `.removeDuplicates(by:)` still prevents redundant redraws.
-        let themeChanges = NotificationCenter.default.publisher(for: .lidCodeThemeDidChange)
-            .map { _ in () }
-            .prepend(())
         iconSink = model.$snapshot
             .combineLatest(model.$setting, model.$profiles)
-            .combineLatest(themeChanges)
-            .map { state, _ in MenuBarContent(state.0, setting: state.1, profiles: state.2) }
+            .map { MenuBarContent($0.0, setting: $0.1, profiles: $0.2) }
             .removeDuplicates(by: { $0 == $1 })
             .sink { [weak self] content in
                 DispatchQueue.main.async { self?.applyStatusBar(content) }
@@ -99,27 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         struct Metric: Equatable {
             var text: String
             var label: String
-            var remaining: Double
-            var themeName: String
         }
         var icon: Icon
         var metricTexts: [Metric]
-        var activeBadge: Int?          // nil = hidden
-        var blockedBadge: Int?
-        var errorBadge: Int?
-        var warningKind: WarningKind?
-        // Settings for each element's visibility
-        var showStateIcon: Bool
-        var showActiveBadge: Bool
-        var showBlockedBadge: Bool
-        var showErrorBadge: Bool
-        var showTempWarnIcon: Bool
-        var showAlertIcon: Bool
-
-        enum WarningKind: Equatable {
-            case hot
-            case veryHot
-        }
 
         init(_ snapshot: RuntimeSnapshot, setting: Setting, profiles: [AIProfile]) {
             icon = Icon(snapshot)
@@ -132,8 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       account.asOf.map({ Date().timeIntervalSince($0) <= ClaudeUsageReader.staleAfterSecond }) ?? !currentUsage.isStale,
                       let window = account[keyPath: keyPath] else { return nil }
                 let remaining = min(100, max(0, 100 - window.utilization))
-                let themeName = UserDefaults.standard.string(forKey: "appTheme") ?? AppTheme.blue.rawValue
-                return Metric(text: "\(Int(remaining.rounded()))%", label: "\(account.label) \(keyPath == \.fiveHour ? "5h" : "1w")", remaining: remaining, themeName: themeName)
+                return Metric(text: "\(Int(remaining.rounded()))%", label: "\(account.label) \(keyPath == \.fiveHour ? "5h" : "1w")")
             }
             metricTexts = profiles.filter(\.isEnabled).flatMap { profile in
                 let account = readable.first { $0.key == profile.id }
@@ -141,32 +187,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return [metric(profile.menuBarShow5h ?? (claude ? setting.menuBarShowClaude5h : setting.menuBarShowCodex5h), account, \.fiveHour),
                         metric(profile.menuBarShow1w ?? (claude ? setting.menuBarShowClaude1w : setting.menuBarShowCodex1w), account, \.sevenDay)].compactMap { $0 }
             }
-
-            // Session count badges (C7-C10)
-            let sessions = snapshot.agentSession.sessions
-            let activeCount = sessions.filter { $0.status == .running }.count
-            let blockedCount = sessions.filter { $0.status == .blocked }.count
-            let errorCount = sessions.filter { $0.status == .error }.count
-
-            activeBadge = activeCount > 0 ? activeCount : nil
-            blockedBadge = blockedCount > 0 ? blockedCount : nil
-            errorBadge = errorCount > 0 ? errorCount : nil
-
-            // Warning slot (H1-H4) — exactly one slot
-            let thermal = snapshot.thermal
-            if thermal.level >= .serious {
-                warningKind = thermal.level == .critical ? .veryHot : .hot
-            } else {
-                warningKind = nil
-            }
-
-            // Visibility toggles (I1, I2)
-            showStateIcon = false
-            showActiveBadge = false
-            showBlockedBadge = false
-            showErrorBadge = false
-            showTempWarnIcon = true
-            showAlertIcon = false
         }
     }
 
@@ -198,13 +218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Renders the composite menu bar image: state icon + percent text + count badges + warning icon.
+    /// Renders the menu bar image: the usage percentages only.
     ///
     /// Rendering approach: compose a single NSImage that is `isTemplate = false`, so all
     /// colours survive the menu bar's dark/light mode without being flattened to monochrome.
-    /// The state icon is drawn from an SF Symbol at a reduced size; text and circles are
-    /// drawn directly with AppKit APIs. All elements are crisp on Retina because the image
-    /// is created at 2× scale (scale = 2) and the status bar scales it down automatically.
+    /// Text is drawn directly with AppKit APIs. All elements are crisp on Retina
+    /// because the image is created at 2× scale (scale = 2) and the status bar scales it
+    /// down automatically.
     func applyStatusBar(_ content: MenuBarContent) {
         guard let button = statusItem?.button else { return }
 
@@ -212,17 +232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let barH: CGFloat = 18           // status bar item height
         let iconSize: CGFloat = 14       // SF Symbol point size
         let maxIconH: CGFloat = 15       // ceiling on a symbol's drawn height
-        let badgeDiam: CGFloat = 14      // badge circle diameter
         let pctFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         let gap: CGFloat = 3             // space between elements
 
-        // Determine which elements are visible
-        let showIcon = content.showStateIcon
         let showPct = !content.metricTexts.isEmpty
-        let showActive = content.showActiveBadge && content.activeBadge != nil
-        let showBlocked = content.showBlockedBadge && content.blockedBadge != nil
-        let showError = content.showErrorBadge && content.errorBadge != nil
-        let warnKind = content.warningKind
 
         /// Render an SF Symbol tinted, and report the size it should actually be drawn at.
         ///
@@ -250,30 +263,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return (tinted, size)
         }
 
-        // Built before measuring, because the width each one needs is a property of the
-        // glyph rather than a constant we can assume.
-        let stateSymbol = showIcon
-            ? symbol(content.icon.symbolName, color: .labelColor)
-            : nil
-        let warnSymbol: (image: NSImage, size: NSSize)? = {
-            guard let warn = warnKind else { return nil }
-            return symbol("exclamationmark.triangle.fill",
-                          color: warn == .veryHot ? .systemRed : .systemOrange)
-        }()
+        // Structural fallback: when every usage metric is off or stale (a fresh install,
+        // or a timed-out usage read) the state glyph stands in, so the status item is
+        // never blank and the app stays clickable. Built before measuring, because the
+        // width it needs is a property of the glyph rather than a constant we can assume.
+        let stateSymbol = showPct ? nil : symbol(content.icon.symbolName, color: .labelColor)
 
         // ── Measure total width ───────────────────────────────────────────────────
         var width: CGFloat = 4  // leading padding
         if let stateSymbol { width += stateSymbol.size.width + gap }
         if showPct {
             let metricsWidth = content.metricTexts.reduce(CGFloat.zero) {
-                $0 + 12 + 2 + ($1.text as NSString).size(withAttributes: [.font: pctFont]).width
+                $0 + ($1.text as NSString).size(withAttributes: [.font: pctFont]).width
             } + CGFloat(max(0, content.metricTexts.count - 1)) * gap
             width += metricsWidth + gap
         }
-        if showActive { width += badgeDiam + gap }
-        if showBlocked { width += badgeDiam + gap }
-        if showError { width += badgeDiam + gap }
-        if let warnSymbol { width += warnSymbol.size.width + gap }
         width += 2  // trailing padding
         width = max(width, 16)
 
@@ -299,8 +303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             x += rendered.size.width + gap
         }
 
-        // State icon — adaptive foreground colour (white in dark menu bar, black in light).
-        // labelColor is the correct menu-bar foreground: black on light bar, white on dark.
+        // Fallback state icon — labelColor is the correct menu-bar foreground: black on
+        // light bar, white on dark.
         if let stateSymbol { draw(stateSymbol) }
 
         // Percent text
@@ -308,74 +312,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let attrs: [NSAttributedString.Key: Any] = [.font: pctFont, .foregroundColor: NSColor.labelColor]
             for (index, metric) in content.metricTexts.enumerated() {
                 if index > 0 { x += gap }
-                let ringRect = NSRect(x: x, y: (barH - 12) / 2, width: 12, height: 12)
-                let ringWidth: CGFloat = 2.5
-                let ringRadius = (ringRect.width - ringWidth) / 2
-                let ring = NSBezierPath(ovalIn: ringRect.insetBy(dx: ringWidth / 2, dy: ringWidth / 2))
-                ring.lineWidth = ringWidth
-                NSColor.tertiaryLabelColor.withAlphaComponent(0.25).setStroke()
-                ring.stroke()
-                let color = NSColor(AppTheme(rawValue: metric.themeName)?.color ?? AppTheme.blue.color)
-                let progress = NSBezierPath()
-                progress.lineWidth = ringWidth
-                progress.lineCapStyle = .round
-                progress.appendArc(withCenter: NSPoint(x: ringRect.midX, y: ringRect.midY), radius: ringRadius,
-                                   startAngle: 90, endAngle: 90 - 360 * metric.remaining / 100, clockwise: true)
-                color.setStroke()
-                progress.stroke()
-                x += 15
                 let size = (metric.text as NSString).size(withAttributes: attrs)
                 (metric.text as NSString).draw(at: NSPoint(x: x, y: (barH - size.height) / 2), withAttributes: attrs)
                 x += size.width + gap
             }
         }
 
-        // Helper: draw a coloured circle badge with a number
-        func drawBadge(count: Int, color: NSColor) {
-            let badgeRect = NSRect(x: x, y: (barH - badgeDiam) / 2, width: badgeDiam, height: badgeDiam)
-            color.setFill()
-            NSBezierPath(ovalIn: badgeRect).fill()
-
-            let numStr = "\(count)"
-            let numFont = NSFont.systemFont(ofSize: count > 9 ? 8 : 9, weight: .bold)
-            let numAttrs: [NSAttributedString.Key: Any] = [
-                .font: numFont,
-                .foregroundColor: NSColor.white
-            ]
-            let numSize = (numStr as NSString).size(withAttributes: numAttrs)
-            let numPt = NSPoint(
-                x: badgeRect.midX - numSize.width / 2,
-                y: badgeRect.midY - numSize.height / 2
-            )
-            (numStr as NSString).draw(at: numPt, withAttributes: numAttrs)
-            x += badgeDiam + gap
-        }
-
-        // Active badge — blue
-        if showActive, let count = content.activeBadge {
-            drawBadge(count: count, color: NSColor.systemBlue)
-        }
-        // Blocked badge — yellow/orange
-        if showBlocked, let count = content.blockedBadge {
-            drawBadge(count: count, color: NSColor.systemOrange)
-        }
-        // Error badge — red
-        if showError, let count = content.errorBadge {
-            drawBadge(count: count, color: NSColor.systemRed)
-        }
-
-        // Warning icon — one slot only (H1-H4).
-        // Rendered in the specific warning colour using symbol configuration, not as a
-        // template, so the orange/red survives the menu bar's monochrome flatten.
-        if let warnSymbol { draw(warnSymbol) }
-
         img.unlockFocus()
 
         button.image = img
-        var labels = content.metricTexts.map { "\($0.label): \($0.text) left" }
-        if let warning = content.warningKind {
-            labels.append(warning == .veryHot ? "Very hot — check airflow" : "Hot — check airflow")
-        }
+        let labels = content.metricTexts.map { "\($0.label): \($0.text) left" }
         button.toolTip = labels.joined(separator: "\n")
         button.setAccessibilityLabel(labels.isEmpty ? "Lidcode" : button.toolTip)
         button.title = ""
@@ -477,7 +423,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// A separate launcher waits for this PID to exit before starting a fresh app.
+    ///
+    /// When this process is launchd-supervised, the faster and more deterministic
+    /// path is `launchctl kickstart -k` (kill-and-restart in one call) rather than
+    /// quitting and trusting a detached pid-wait launcher to notice — launchd
+    /// already owns exactly this job (Amendment 2, review #5). The `launchctl`
+    /// call itself runs off main, since it blocks.
     func restartApp() {
+        guard !isSupervised else {
+            // Deterministic, not a race (review #2, Low): the previous version
+            // spawned `launchctl kickstart -k` on a background queue AND called
+            // `quitApp()` — two independently-timed teardown/restart paths for
+            // the same process, with no ordering guarantee between the kill
+            // signal `kickstart -k` sends and this process's own exit. Shutting
+            // down cleanly and exiting non-zero lets `KeepAlive.SuccessfulExit:
+            // false` do the one and only restart, with nothing else racing it.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { exit(1) }
+            model.shutdown()
+            exit(1)
+        }
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
         let bundled = Bundle.main.bundleURL.pathExtension == "app"

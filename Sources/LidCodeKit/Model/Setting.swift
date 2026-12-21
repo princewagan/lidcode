@@ -103,9 +103,47 @@ public struct Setting: Codable, Sendable, Equatable {
     /// session the user actually asked for.
     public var isClamshellArmed: Bool
 
+    /// Whether the current arm opted out of auto-off-when-done ("keep until
+    /// timer"). Derived from `LidCodeRuntime`'s `isClamshellKeepUntilTimer`
+    /// ivar and nowhere else — same mirror pattern as `isClamshellArmed`
+    /// directly above — and restored alongside it in `start()` (Amendment 3,
+    /// review #2, Medium #3). Without this, any relaunch (the watchdog's own
+    /// automatic ones included) silently lost an opted-out arm's exemption,
+    /// so auto-off applied to a hold the caller had explicitly asked to keep
+    /// for its full duration.
+    public var isClamshellKeepUntilTimer: Bool
+
     /// Dim the built-in display to minimum while the lid is shut and closed-lid
     /// protection is armed. Restored to the previous level when the lid opens.
     public var isDimOnLidCloseOn: Bool
+
+    // ── Alerts and auto-off (Phase 2) ──────────────────────────────────────────
+    // All default on — these mirror notifications LidCode already sends for a
+    // manual stop/timer expiry; the new part is session-complete/waiting/errored,
+    // usage-threshold, and lid-ending-soon coverage, plus turning the lid setting
+    // off by itself once nothing is left running.
+
+    /// Notify when a session finishes, errors, or starts waiting on the user.
+    public var isSessionAlertsOn: Bool
+    /// Notify when 5-hour/weekly usage crosses the warn/critical thresholds below.
+    public var isUsageAlertsOn: Bool
+    /// Notify a few minutes before closed-lid protection's timer runs out.
+    public var isLidEndingAlertOn: Bool
+    /// How many minutes before the closed-lid timer expires the warning fires.
+    public var lidEndingLeadMinute: Int
+    /// Usage percentage (5h or 7d) at which the "approaching your limit" alert fires.
+    public var usageWarnPercent: Int
+    /// Usage percentage at which the more urgent "at your limit" alert fires.
+    /// `normalized()` keeps this strictly greater than `usageWarnPercent`.
+    public var usageCriticalPercent: Int
+    /// Turn closed-lid protection off by itself once every tracked session has
+    /// finished (after a grace window — see `LidCodeRuntime.autoOffGraceSecond` —
+    /// so a session that is merely between turns does not trip this).
+    public var isLidOffWhenDoneOn: Bool
+
+    public static let lidEndingLeadMinuteRange = 1...60
+    public static let usageWarnPercentRange = 50...99
+    public static let usageCriticalPercentRange = 60...100
 
     /// Which generation of defaults this file was written against.
     ///
@@ -206,12 +244,20 @@ public struct Setting: Codable, Sendable, Equatable {
         menuBarShowCodex5h: false,
         menuBarShowCodex1w: false,
         isClamshellArmed: false,
+        isClamshellKeepUntilTimer: false,
         isDimOnLidCloseOn: true,
         settingVersion: currentVersion,
         isMemoryWarningOn: true,
         memoryWarnSwapPercent: 50,
         memoryCriticalSwapPercent: 85,
-        memoryAppRowCount: 5
+        memoryAppRowCount: 5,
+        isSessionAlertsOn: true,
+        isUsageAlertsOn: true,
+        isLidEndingAlertOn: true,
+        lidEndingLeadMinute: 10,
+        usageWarnPercent: 80,
+        usageCriticalPercent: 95,
+        isLidOffWhenDoneOn: true
     )
 
     /// Every parameter added after `isNetworkProbeOn` has a default, so the existing
@@ -241,12 +287,20 @@ public struct Setting: Codable, Sendable, Equatable {
         menuBarShowCodex5h: Bool = false,
         menuBarShowCodex1w: Bool = false,
         isClamshellArmed: Bool = false,
+        isClamshellKeepUntilTimer: Bool = false,
         isDimOnLidCloseOn: Bool = true,
         settingVersion: Int = Setting.currentVersion,
         isMemoryWarningOn: Bool = true,
         memoryWarnSwapPercent: Int = 50,
         memoryCriticalSwapPercent: Int = 85,
-        memoryAppRowCount: Int = 5
+        memoryAppRowCount: Int = 5,
+        isSessionAlertsOn: Bool = true,
+        isUsageAlertsOn: Bool = true,
+        isLidEndingAlertOn: Bool = true,
+        lidEndingLeadMinute: Int = 10,
+        usageWarnPercent: Int = 80,
+        usageCriticalPercent: Int = 95,
+        isLidOffWhenDoneOn: Bool = true
     ) {
         self.softBatteryPercent = softBatteryPercent
         self.hardBatteryPercent = hardBatteryPercent
@@ -272,12 +326,20 @@ public struct Setting: Codable, Sendable, Equatable {
         self.menuBarShowCodex5h = menuBarShowCodex5h
         self.menuBarShowCodex1w = menuBarShowCodex1w
         self.isClamshellArmed = isClamshellArmed
+        self.isClamshellKeepUntilTimer = isClamshellKeepUntilTimer
         self.isDimOnLidCloseOn = isDimOnLidCloseOn
         self.settingVersion = settingVersion
         self.isMemoryWarningOn = isMemoryWarningOn
         self.memoryWarnSwapPercent = memoryWarnSwapPercent
         self.memoryCriticalSwapPercent = memoryCriticalSwapPercent
         self.memoryAppRowCount = memoryAppRowCount
+        self.isSessionAlertsOn = isSessionAlertsOn
+        self.isUsageAlertsOn = isUsageAlertsOn
+        self.isLidEndingAlertOn = isLidEndingAlertOn
+        self.lidEndingLeadMinute = lidEndingLeadMinute
+        self.usageWarnPercent = usageWarnPercent
+        self.usageCriticalPercent = usageCriticalPercent
+        self.isLidOffWhenDoneOn = isLidOffWhenDoneOn
     }
 
     /// Decoded field by field with a fallback per key.
@@ -332,6 +394,8 @@ public struct Setting: Codable, Sendable, Equatable {
         menuBarShowCodex1w = try container.decodeIfPresent(Bool.self, forKey: .menuBarShowCodex1w) ?? fallback.menuBarShowCodex1w
         isClamshellArmed = try container.decodeIfPresent(Bool.self, forKey: .isClamshellArmed)
             ?? fallback.isClamshellArmed
+        isClamshellKeepUntilTimer = try container.decodeIfPresent(Bool.self, forKey: .isClamshellKeepUntilTimer)
+            ?? fallback.isClamshellKeepUntilTimer
         isDimOnLidCloseOn = try container.decodeIfPresent(Bool.self, forKey: .isDimOnLidCloseOn)
             ?? fallback.isDimOnLidCloseOn
         // Absent means version 1 — the format before the field existed. Not `currentVersion`:
@@ -345,6 +409,20 @@ public struct Setting: Codable, Sendable, Equatable {
             ?? fallback.memoryCriticalSwapPercent
         memoryAppRowCount = try container.decodeIfPresent(Int.self, forKey: .memoryAppRowCount)
             ?? fallback.memoryAppRowCount
+        isSessionAlertsOn = try container.decodeIfPresent(Bool.self, forKey: .isSessionAlertsOn)
+            ?? fallback.isSessionAlertsOn
+        isUsageAlertsOn = try container.decodeIfPresent(Bool.self, forKey: .isUsageAlertsOn)
+            ?? fallback.isUsageAlertsOn
+        isLidEndingAlertOn = try container.decodeIfPresent(Bool.self, forKey: .isLidEndingAlertOn)
+            ?? fallback.isLidEndingAlertOn
+        lidEndingLeadMinute = try container.decodeIfPresent(Int.self, forKey: .lidEndingLeadMinute)
+            ?? fallback.lidEndingLeadMinute
+        usageWarnPercent = try container.decodeIfPresent(Int.self, forKey: .usageWarnPercent)
+            ?? fallback.usageWarnPercent
+        usageCriticalPercent = try container.decodeIfPresent(Int.self, forKey: .usageCriticalPercent)
+            ?? fallback.usageCriticalPercent
+        isLidOffWhenDoneOn = try container.decodeIfPresent(Bool.self, forKey: .isLidOffWhenDoneOn)
+            ?? fallback.isLidOffWhenDoneOn
     }
 
     /// Bring an older settings file up to the current generation of defaults.
@@ -396,6 +474,17 @@ public struct Setting: Codable, Sendable, Equatable {
                 Setting.memoryCriticalSwapRange.upperBound)
         }
         copy.memoryAppRowCount = memoryAppRowCount.clamped(to: Setting.memoryAppRowRange)
+        copy.lidEndingLeadMinute = lidEndingLeadMinute.clamped(to: Setting.lidEndingLeadMinuteRange)
+        copy.usageWarnPercent = usageWarnPercent.clamped(to: Setting.usageWarnPercentRange)
+        copy.usageCriticalPercent = usageCriticalPercent.clamped(to: Setting.usageCriticalPercentRange)
+        if copy.usageCriticalPercent <= copy.usageWarnPercent {
+            // Same "push critical one point above warn" rule as the memory/battery
+            // pairs above — a hand-edited file with warn >= critical would otherwise
+            // make the critical alert unreachable.
+            copy.usageCriticalPercent = min(
+                copy.usageWarnPercent + 1,
+                Setting.usageCriticalPercentRange.upperBound)
+        }
         // Anything that has been through here is, by definition, in the current shape.
         copy.settingVersion = Setting.currentVersion
         return copy
@@ -486,6 +575,36 @@ public enum LidCodePath {
     /// interrupted before it could put brightness back — we restore immediately.
     public static var brightnessRestore: URL {
         supportDirectory.appendingPathComponent("brightness-restore.json")
+    }
+
+    /// `StartupLoopGuard`'s persisted launch-timestamp history, used to
+    /// detect a crash loop before the app ever reaches a healthy state
+    /// (Amendment 3, review #2, Low) — distinct from `relaunchHistory`,
+    /// which only covers the watchdog's own post-startup relaunches.
+    public static var startupLaunchHistory: URL {
+        supportDirectory.appendingPathComponent("startup-launch-history.json")
+    }
+
+    /// `AlertMonitor`'s persisted usage-threshold de-duplication state, so a
+    /// relaunch (including the watchdog's own automatic ones) does not re-fire
+    /// a usage warning/critical alert that already fired before the relaunch
+    /// (review #8).
+    public static var alertUsageDedupe: URL {
+        supportDirectory.appendingPathComponent("alert-usage-dedupe.json")
+    }
+
+    /// `SingleInstanceLock`'s backing file — the one kernel-arbitrated `flock(2)`
+    /// decision that replaces the old `NSRunningApplication` enumeration race
+    /// (review #6).
+    public static var instanceLock: URL {
+        supportDirectory.appendingPathComponent("app.lock")
+    }
+
+    /// Persisted timestamps of automatic watchdog relaunches, read by `RelaunchLimiter`
+    /// so the N-per-hour cap survives the very relaunch it is limiting — an in-memory
+    /// counter would reset to zero on every relaunch.
+    public static var relaunchHistory: URL {
+        supportDirectory.appendingPathComponent("relaunch-history.json")
     }
 
     public static func ensureSupportDirectory() throws {

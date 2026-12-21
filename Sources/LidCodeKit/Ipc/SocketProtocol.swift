@@ -8,7 +8,23 @@ public enum AppRequest: Codable, Sendable {
     case status
     case start(second: Int?, mode: HoldMode)
     case stop
-    case clamshell(isOn: Bool, second: Int?, mode: HoldMode)
+    /// `keepUntilTimer` opts this arm out of auto-off-when-done entirely (Amendment
+    /// 2): the menu UI passes `false` (auto-off applies by default), the CLI's
+    /// `lidcode lid on` passes `true` by default to preserve its documented
+    /// fixed-duration contract, and MCP's `lidcode_lid` passes `false` by default
+    /// with an explicit opt-out.
+    ///
+    /// `Bool?`, not `Bool` (Amendment 3, review #2 High #2): an already-installed
+    /// CLI predating this field (`~/.local/bin/lidcode`, which is a real copy, not
+    /// a symlink — an upgrade does not touch it) sends a `clamshell` payload with
+    /// no `keepUntilTimer` key at all. Swift's synthesized `Decodable` only
+    /// `decodeIfPresent`s an `Optional`-typed associated value, so a missing key
+    /// decodes to `nil` here instead of throwing `keyNotFound` and failing the
+    /// whole request. `nil` is then treated as `true` at the one call site that
+    /// consumes it (`AppModel`'s `.clamshell` handler) — the CLI's documented
+    /// contract (fixed-duration hold, unaffected by session activity), exactly
+    /// what an old CLI binary already expects.
+    case clamshell(isOn: Bool, second: Int?, mode: HoldMode, keepUntilTimer: Bool?)
     case autowatch(isOn: Bool)
     case watch(pattern: String)
     case unwatch(pattern: String)
@@ -27,6 +43,9 @@ public enum AppRequest: Codable, Sendable {
     case recentLog(limit: Int)
     case notify(title: String, body: String)
     case settingList
+    /// Session-complete/waiting/errored, usage-threshold, and lid-ending-soon
+    /// alerts, most recent first within the runtime's bounded ring buffer.
+    case alerts(limit: Int)
     /// Also how the two safety guards are turned on and off — they are persisted
     /// settings, not a transient mode, so they travel in the same patch as every other
     /// threshold. This replaces the old `override(second:)` request, which expressed a
@@ -67,6 +86,14 @@ public struct SettingPatch: Codable, Sendable {
     public var memoryWarnSwapPercent: Int?
     public var memoryCriticalSwapPercent: Int?
     public var memoryAppRowCount: Int?
+    // Alerts and auto-off (Phase 2)
+    public var isSessionAlertsOn: Bool?
+    public var isUsageAlertsOn: Bool?
+    public var isLidEndingAlertOn: Bool?
+    public var lidEndingLeadMinute: Int?
+    public var usageWarnPercent: Int?
+    public var usageCriticalPercent: Int?
+    public var isLidOffWhenDoneOn: Bool?
 
     public init(
         softBatteryPercent: Int? = nil,
@@ -94,7 +121,14 @@ public struct SettingPatch: Codable, Sendable {
         isMemoryWarningOn: Bool? = nil,
         memoryWarnSwapPercent: Int? = nil,
         memoryCriticalSwapPercent: Int? = nil,
-        memoryAppRowCount: Int? = nil
+        memoryAppRowCount: Int? = nil,
+        isSessionAlertsOn: Bool? = nil,
+        isUsageAlertsOn: Bool? = nil,
+        isLidEndingAlertOn: Bool? = nil,
+        lidEndingLeadMinute: Int? = nil,
+        usageWarnPercent: Int? = nil,
+        usageCriticalPercent: Int? = nil,
+        isLidOffWhenDoneOn: Bool? = nil
     ) {
         self.softBatteryPercent = softBatteryPercent
         self.hardBatteryPercent = hardBatteryPercent
@@ -122,6 +156,13 @@ public struct SettingPatch: Codable, Sendable {
         self.memoryWarnSwapPercent = memoryWarnSwapPercent
         self.memoryCriticalSwapPercent = memoryCriticalSwapPercent
         self.memoryAppRowCount = memoryAppRowCount
+        self.isSessionAlertsOn = isSessionAlertsOn
+        self.isUsageAlertsOn = isUsageAlertsOn
+        self.isLidEndingAlertOn = isLidEndingAlertOn
+        self.lidEndingLeadMinute = lidEndingLeadMinute
+        self.usageWarnPercent = usageWarnPercent
+        self.usageCriticalPercent = usageCriticalPercent
+        self.isLidOffWhenDoneOn = isLidOffWhenDoneOn
     }
 
     public var isEmpty: Bool {
@@ -137,6 +178,9 @@ public struct SettingPatch: Codable, Sendable {
             && isDimOnLidCloseOn == nil
             && isMemoryWarningOn == nil && memoryWarnSwapPercent == nil
             && memoryCriticalSwapPercent == nil && memoryAppRowCount == nil
+            && isSessionAlertsOn == nil && isUsageAlertsOn == nil && isLidEndingAlertOn == nil
+            && lidEndingLeadMinute == nil && usageWarnPercent == nil
+            && usageCriticalPercent == nil && isLidOffWhenDoneOn == nil
     }
 
     public func applied(to setting: Setting) -> Setting {
@@ -167,6 +211,13 @@ public struct SettingPatch: Codable, Sendable {
         if let memoryWarnSwapPercent { copy.memoryWarnSwapPercent = memoryWarnSwapPercent }
         if let memoryCriticalSwapPercent { copy.memoryCriticalSwapPercent = memoryCriticalSwapPercent }
         if let memoryAppRowCount { copy.memoryAppRowCount = memoryAppRowCount }
+        if let isSessionAlertsOn { copy.isSessionAlertsOn = isSessionAlertsOn }
+        if let isUsageAlertsOn { copy.isUsageAlertsOn = isUsageAlertsOn }
+        if let isLidEndingAlertOn { copy.isLidEndingAlertOn = isLidEndingAlertOn }
+        if let lidEndingLeadMinute { copy.lidEndingLeadMinute = lidEndingLeadMinute }
+        if let usageWarnPercent { copy.usageWarnPercent = usageWarnPercent }
+        if let usageCriticalPercent { copy.usageCriticalPercent = usageCriticalPercent }
+        if let isLidOffWhenDoneOn { copy.isLidOffWhenDoneOn = isLidOffWhenDoneOn }
         return copy.normalized()
     }
 }
@@ -178,6 +229,7 @@ public enum AppResponse: Codable, Sendable {
     case token(String)
     case text([String])
     case log([LogEntry])
+    case alertLog([AlertEvent])
 }
 
 // MARK: - App ↔ root helper
@@ -238,6 +290,30 @@ public enum Wire {
 
     public static func decode<T: Decodable>(_ type: T.Type, from line: Data) throws -> T {
         try decoder.decode(type, from: line)
+    }
+
+    /// Decodes one CLI/MCP request line, or produces an explicit `.failed`
+    /// response instead of silently defaulting to `.status` when decoding
+    /// fails (Amendment 3, review #2 High #2). The previous behavior —
+    /// `(try? Wire.decode(AppRequest.self, from: line)) ?? .status` — made an
+    /// undecodable payload (most concretely: an already-installed CLI
+    /// predating a newly added, non-optional field) look EXACTLY like a
+    /// successful `lidcode status` call: the socket handler returned a real
+    /// snapshot, `report(...)` printed it, the process exited 0, and whatever
+    /// the caller actually asked for (e.g. `lidcode lid on --timer 8h`) never
+    /// happened — with nothing in the output distinguishing that from a
+    /// genuine status request. Extracted as a pure function (no socket, no
+    /// `LidCodeApp`) so the decode-failure branch is directly unit-testable.
+    public enum RequestDecodeOutcome: Sendable {
+        case request(AppRequest)
+        case failure(AppResponse)
+    }
+
+    public static func decodeRequestOrFailure(from line: Data) -> RequestDecodeOutcome {
+        guard let request = try? decode(AppRequest.self, from: line) else {
+            return .failure(.failed("unrecognized request; the running app does not understand this payload. Update the CLI/MCP server and try again."))
+        }
+        return .request(request)
     }
 }
 
