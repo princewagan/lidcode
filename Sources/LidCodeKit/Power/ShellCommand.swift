@@ -42,6 +42,25 @@ public enum ShellCommand {
         _ arguments: [String],
         timeoutSecond: Double = 5
     ) -> String? {
+        runStatus(path, arguments, timeoutSecond: timeoutSecond).output
+    }
+
+    /// Same deadline/drain/reap contract as `run`, but also reports the
+    /// child's real exit status — `nil` on a spawn failure or a timeout,
+    /// otherwise `process.terminationStatus`.
+    ///
+    /// Added for review #1 (Amendment 3): `run`'s stdout-only contract let
+    /// `AppRelaunchAgent` treat `launchctl kickstart`/`bootstrap` failing
+    /// (non-zero exit, e.g. 113 "No such process" for an unloaded job) as
+    /// success, because `ShellCommand.run(...) != nil` is true even for a
+    /// command that ran and failed — `nil` only ever meant "did not finish in
+    /// time", never "failed". Callers that must distinguish "ran and failed"
+    /// from "succeeded" need the real status, not just presence of output.
+    public static func runStatus(
+        _ path: String,
+        _ arguments: [String],
+        timeoutSecond: Double = 5
+    ) -> (status: Int32?, output: String?) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -68,7 +87,7 @@ public enum ShellCommand {
         do {
             try process.run()
         } catch {
-            return nil
+            return (nil, nil)
         }
 
         readQueue.async {
@@ -96,14 +115,14 @@ public enum ShellCommand {
             // Deliberately *not* waited on. The reader closure unblocks by itself when
             // the kernel closes the pipe, and blocking here to confirm that would
             // reintroduce the unbounded wait this whole function exists to remove.
-            return nil
+            return (nil, nil)
         }
 
         // Reap the child. It has already closed stdout (the drain loop ended), so this
         // cannot block for long — but the timeout is kept anyway so a zombie cannot pin
         // the caller. `DispatchSemaphore.wait(timeout:)` always returns; it cannot leak.
         _ = exited.wait(timeout: .now() + 1)
-        return String(decoding: output.data, as: UTF8.self)
+        return (process.terminationStatus, String(decoding: output.data, as: UTF8.self))
     }
 
     /// Concurrent on purpose: a blocked drain must never delay an unrelated command's

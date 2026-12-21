@@ -74,6 +74,35 @@ final class ShellCommandTest: XCTestCase {
         XCTAssertEqual(ShellCommand.run("/usr/bin/false", [], timeoutSecond: 5), "")
     }
 
+    // MARK: - runStatus (Amendment 3, review #2 Critical #1)
+    //
+    // `run`'s stdout-only contract is exactly what let `AppRelaunchAgent` treat a
+    // FAILED `launchctl` call as a success: `run(...) != nil` is true even for a
+    // command that ran and exited non-zero, because `run` only reports "did not
+    // finish in time" via `nil`, never "failed". `runStatus` is the fix: it reports
+    // the real exit status alongside the output.
+
+    func testRunStatusReportsZeroOnSuccess() {
+        let (status, output) = ShellCommand.runStatus("/bin/echo", ["hi"], timeoutSecond: 5)
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(output?.trimmingCharacters(in: .whitespacesAndNewlines), "hi")
+    }
+
+    /// The exact defect: a command that runs and FAILS must report a non-zero
+    /// status, distinguishable from both success and a timeout — `run`'s
+    /// stdout-only contract collapses this case into "looks the same as success".
+    func testRunStatusReportsNonZeroOnFailureEvenWithOutput() {
+        let (status, output) = ShellCommand.runStatus("/bin/sh", ["-c", "echo partial; exit 7"], timeoutSecond: 5)
+        XCTAssertEqual(status, 7)
+        XCTAssertEqual(output?.trimmingCharacters(in: .whitespacesAndNewlines), "partial")
+    }
+
+    func testRunStatusReportsNilStatusOnTimeout() {
+        let (status, output) = ShellCommand.runStatus("/bin/sleep", ["30"], timeoutSecond: 0.3)
+        XCTAssertNil(status)
+        XCTAssertNil(output)
+    }
+
     /// Regression for the `waitUntilExit`-on-concurrent-queue thread leak.
     ///
     /// The defect: `waitForExit` dispatched `process.waitUntilExit()` onto `readQueue`
